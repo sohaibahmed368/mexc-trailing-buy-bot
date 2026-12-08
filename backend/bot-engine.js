@@ -187,6 +187,7 @@ class MexcDipGridEngine {
     symbol,
     investmentUsdt,
     priceDecreasePct,
+    upTrailPct = 1.0,
     targetObiPct,
     targetRsi4h,
     takeProfitPct,
@@ -197,6 +198,7 @@ class MexcDipGridEngine {
 
     const parsedInvestment = parseFloat(investmentUsdt);
     const parsedDecrease = parseFloat(priceDecreasePct);
+    const parsedUpTrail = upTrailPct === undefined || upTrailPct === null || upTrailPct === '' ? 1.0 : parseFloat(upTrailPct);
     const parsedObi = parseFloat(targetObiPct);
     const parsedRsi = parseFloat(targetRsi4h);
     const parsedTp = parseFloat(takeProfitPct);
@@ -206,6 +208,9 @@ class MexcDipGridEngine {
     }
     if (!Number.isFinite(parsedDecrease) || parsedDecrease <= 0 || parsedDecrease >= 100) {
       throw new Error('Price decrease percentage must be between 0.01% and 99%.');
+    }
+    if (!Number.isFinite(parsedUpTrail) || parsedUpTrail <= 0 || parsedUpTrail >= 100) {
+      throw new Error('Upward trail percentage must be between 0.01% and 99%.');
     }
     if (!Number.isFinite(parsedObi) || parsedObi < 0 || parsedObi > 100) {
       throw new Error('OB Index threshold must be between 0% and 100%.');
@@ -234,6 +239,7 @@ class MexcDipGridEngine {
       symbol: normSymbol,
       investmentUsdt: parsedInvestment,
       priceDecreasePct: parsedDecrease,
+      upTrailPct: parsedUpTrail,
       targetObiPct: parsedObi,
       targetRsi4h: parsedRsi,
       takeProfitPct: parsedTp,
@@ -350,7 +356,23 @@ class MexcDipGridEngine {
         const sellChanged = await this._checkOpenSellLimits(card, livePrice);
         if (sellChanged) changed = true;
 
-        // 2. Refresh live MEXC OBI and 4h RSI
+        // 2. Upward Trail: if no open positions and price rises >= upTrailPct% above referencePrice, move reference & nextBuy up
+        const upTrailPct = Number.isFinite(Number(card.upTrailPct)) && Number(card.upTrailPct) > 0
+          ? Number(card.upTrailPct)
+          : 1.0;
+
+        if ((!card.openPositions || card.openPositions.length === 0) && livePrice >= card.referencePrice * (1 + upTrailPct / 100)) {
+          card.referencePrice = livePrice;
+          card.nextBuyTriggerPrice = livePrice * (1 - card.priceDecreasePct / 100);
+          this.log(
+            `📈 [UPWARD TRAIL] ${card.symbol} rose +${upTrailPct}% to $${livePrice}. Next Buy raised to $${card.nextBuyTriggerPrice.toFixed(4)} (-${card.priceDecreasePct}%).`,
+            'info',
+            card.symbol
+          );
+          changed = true;
+        }
+
+        // 3. Refresh live MEXC OBI and 4h RSI
         const indicators = await this._getSymbolIndicators(card.symbol, depthCache);
         card.currentObiPct = indicators.obiPct;
         card.bidUsd = indicators.bidUsd;
@@ -370,7 +392,7 @@ class MexcDipGridEngine {
         };
         changed = true;
 
-        // 3. Execute Buy + Sell Limit ONLY when ALL 3 gates pass
+        // 4. Execute Buy + Sell Limit if ALL 3 gates pass; otherwise if price hit drop target without indicator match, trail Next Buy downward
         if (priceDropMet && obiMet && rsiMet && !this.processingCards.has(card.id)) {
           this.processingCards.add(card.id);
           try {
@@ -379,6 +401,16 @@ class MexcDipGridEngine {
           } finally {
             this.processingCards.delete(card.id);
           }
+        } else if (priceDropMet && !(obiMet && rsiMet)) {
+          card.referencePrice = livePrice;
+          card.nextBuyTriggerPrice = livePrice * (1 - card.priceDecreasePct / 100);
+          card.lastCheck.priceDropMet = false;
+          this.log(
+            `📉 [DOWNWARD TRAIL] ${card.symbol} reached $${livePrice} without indicator match (OBI ${indicators.obiPct}% vs ≥${card.targetObiPct}%, 4h RSI ${indicators.rsi4h} vs ≤${card.targetRsi4h}). Next Buy lowered to $${card.nextBuyTriggerPrice.toFixed(4)} (-${card.priceDecreasePct}%).`,
+            'info',
+            card.symbol
+          );
+          changed = true;
         }
       }
 

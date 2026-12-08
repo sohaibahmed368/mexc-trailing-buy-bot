@@ -173,22 +173,29 @@ async function runTests() {
   await engine.tick();
   assert.strictEqual(card.openPositions.length, 0);
 
-  // Tick at 59700 (-0.5%) BUT OBI=55% (< 60%) -> must NOT buy
+  // Tick at 59700 (-0.5%) BUT OBI=55% (< 60%) -> must NOT buy, and Downward Trail lowers nextBuyTriggerPrice by 0.5%
   client.price = 59700;
   client.obiBidUsd = 55000;
   client.obiAskUsd = 45000;
   await engine.tick();
   assert.strictEqual(card.openPositions.length, 0);
+  assert.strictEqual(card.referencePrice, 59700);
+  assert(Math.abs(card.nextBuyTriggerPrice - 59401.5) < 0.01);
 
-  // Tick at 59700 with OBI=65% BUT RSI high -> must NOT buy
+  // Tick at 59401.5 with OBI=65% BUT RSI high -> must NOT buy, Downward Trail lowers again
+  client.price = 59401.5;
   client.obiBidUsd = 65000;
   client.obiAskUsd = 35000;
   client.rsiDirection = 'up';
   engine.rsiCache.clear();
   await engine.tick();
   assert.strictEqual(card.openPositions.length, 0);
+  assert(Math.abs(card.nextBuyTriggerPrice - 59401.5 * 0.995) < 0.01);
 
-  // Tick at 59700 with OBI=65% AND RSI low -> BUY #1 + SELL LIMIT #1!
+  // Reset card reference back to 60000 for clean Buy #1 -> Anti-loop -> Buy #2 -> TP Fill test
+  card.referencePrice = 60000;
+  card.nextBuyTriggerPrice = 59700;
+  client.price = 59700;
   client.rsiDirection = 'down';
   engine.rsiCache.clear();
   await engine.tick();
@@ -200,7 +207,7 @@ async function runTests() {
   assert.strictEqual(pos1.status, 'SELL_LIMIT_PLACED');
   assert(pos1.sellLimitPrice > 59700);
 
-  // Anti-loop check: next tick still at 59700 (or 59500) -> MUST NOT BUY AGAIN!
+  // Anti-loop check: next tick at 59500 (> 59401.5) -> MUST NOT BUY AGAIN!
   client.price = 59500;
   await engine.tick();
   assert.strictEqual(card.openPositions.length, 1, 'Anti-loop guard must prevent buying before 0.5% drop');
@@ -221,6 +228,66 @@ async function runTests() {
   assert.strictEqual(card.totalTradesCompleted, 1);
   assert(card.totalProfitUsdt > 0, 'Completed sell must record positive profit');
   assert(card.referencePrice >= pos2.sellLimitPrice - 0.01);
+
+  // 3. Dedicated test for Upward Trail (+1%) and Downward Trail (-0.5% on missed indicator)
+  client.price = 47000;
+  client.obiBidUsd = 65000;
+  client.obiAskUsd = 35000;
+  client.rsiDirection = 'down';
+  engine.rsiCache.clear();
+
+  const card2 = await engine.createCard({
+    symbol: 'BTCUSDT',
+    investmentUsdt: 10,
+    priceDecreasePct: 0.5,
+    upTrailPct: 1.0,
+    targetObiPct: 60,
+    targetRsi4h: 40,
+    takeProfitPct: 0.6,
+    dryRun: true
+  });
+  assert.strictEqual(card2.nextBuyTriggerPrice, 46765);
+
+  // Price rises +1% to 47470 -> referencePrice & nextBuyTriggerPrice must move UP!
+  client.price = 47470;
+  await engine.tick();
+  assert.strictEqual(card2.openPositions.length, 0);
+  assert.strictEqual(card2.referencePrice, 47470);
+  assert(Math.abs(card2.nextBuyTriggerPrice - 47232.65) < 0.01, 'Next Buy should move up to +0.5% above initial 47000');
+
+  // Price rises further to 49000 -> Next Buy moves up to 49000 * 0.995 = 48755
+  client.price = 49000;
+  await engine.tick();
+  assert.strictEqual(card2.referencePrice, 49000);
+  assert(Math.abs(card2.nextBuyTriggerPrice - 48755) < 0.01);
+
+  // Price dips -0.5% to 48755 with indicators TRUE -> BUYS at 48755!
+  client.price = 48755;
+  await engine.tick();
+  assert.strictEqual(card2.openPositions.length, 1);
+  assert.strictEqual(card2.referencePrice, 48755);
+
+  // Now price drops to 48500 with OBI FALSE -> NO BUY & Next Buy steps down to 48500 * 0.995 = 48257.5
+  client.price = 48500;
+  client.obiBidUsd = 45000;
+  client.obiAskUsd = 55000;
+  await engine.tick();
+  assert.strictEqual(card2.openPositions.length, 1);
+  assert.strictEqual(card2.referencePrice, 48500);
+  assert(Math.abs(card2.nextBuyTriggerPrice - 48257.5) < 0.01);
+
+  // Crash to 46000 with indicators still FALSE -> Next Buy steps down to 46000 * 0.995 = 45770
+  client.price = 46000;
+  await engine.tick();
+  assert.strictEqual(card2.openPositions.length, 1);
+  assert(Math.abs(card2.nextBuyTriggerPrice - 45770) < 0.01);
+
+  // At 45770 indicators turn TRUE -> BUYS at bottom 45770!
+  client.price = 45770;
+  client.obiBidUsd = 65000;
+  client.obiAskUsd = 35000;
+  await engine.tick();
+  assert.strictEqual(card2.openPositions.length, 2, 'Should buy at 45770 once indicators turn true');
 
   // Cleanup temp test dir
   fs.rmSync(tmpDir, { recursive: true, force: true });

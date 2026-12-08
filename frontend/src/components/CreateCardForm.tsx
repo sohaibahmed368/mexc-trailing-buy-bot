@@ -8,6 +8,7 @@ interface CreateCardFormProps {
     symbol: string;
     investmentUsdt: number;
     priceDecreasePct: number;
+    upTrailPct: number;
     targetObiPct: number;
     targetRsi4h: number;
     takeProfitPct: number;
@@ -21,6 +22,7 @@ export default function CreateCardForm({ availableSymbols, hasCredentials, onCre
   const [symbol, setSymbol] = useState('BTCUSDT');
   const [investmentUsdt, setInvestmentUsdt] = useState('10');
   const [priceDecreasePct, setPriceDecreasePct] = useState('0.5');
+  const [upTrailPct, setUpTrailPct] = useState('1.0');
   const [targetObiPct, setTargetObiPct] = useState('60');
   const [targetRsi4h, setTargetRsi4h] = useState('40');
   const [takeProfitPct, setTakeProfitPct] = useState('0.6');
@@ -46,6 +48,7 @@ export default function CreateCardForm({ availableSymbols, hasCredentials, onCre
         symbol: symbol.trim().toUpperCase(),
         investmentUsdt: parseFloat(investmentUsdt),
         priceDecreasePct: parseFloat(priceDecreasePct),
+        upTrailPct: parseFloat(upTrailPct),
         targetObiPct: parseFloat(targetObiPct),
         targetRsi4h: parseFloat(targetRsi4h),
         takeProfitPct: parseFloat(takeProfitPct),
@@ -162,18 +165,33 @@ export default function CreateCardForm({ availableSymbols, hasCredentials, onCre
           </div>
         </div>
 
-        <div className="field">
-          <label>Sell Limit Take Profit (%)</label>
-          <input
-            className="input"
-            type="number"
-            step="0.05"
-            min="0.05"
-            max="500"
-            value={takeProfitPct}
-            onChange={(e) => setTakeProfitPct(e.target.value)}
-            required
-          />
+        <div className="row-2">
+          <div className="field">
+            <label>Sell Limit Take Profit (%)</label>
+            <input
+              className="input"
+              type="number"
+              step="0.05"
+              min="0.05"
+              max="500"
+              value={takeProfitPct}
+              onChange={(e) => setTakeProfitPct(e.target.value)}
+              required
+            />
+          </div>
+          <div className="field">
+            <label>Upward Trail Step (%)</label>
+            <input
+              className="input"
+              type="number"
+              step="0.1"
+              min="0.1"
+              max="50"
+              value={upTrailPct}
+              onChange={(e) => setUpTrailPct(e.target.value)}
+              required
+            />
+          </div>
         </div>
 
         {error && <div className="alert-err">{error}</div>}

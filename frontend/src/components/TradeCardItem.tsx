@@ -94,10 +94,11 @@ export default function TradeCardItem({ card, onToggle, onDelete }: TradeCardIte
       </div>
 
       {/* Config Line */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
-        <span>Order Size: <strong className="mono">${card.investmentUsdt} USDT</strong></span>
-        <span>Sell Limit TP: <strong className="mono">+{card.takeProfitPct}%</strong></span>
-        <span>Sells Hit: <strong className="mono">{card.totalTradesCompleted}</strong></span>
+      <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.35rem', fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+        <span>Order: <strong className="mono">${card.investmentUsdt}</strong></span>
+        <span>TP: <strong className="mono">+{card.takeProfitPct}%</strong></span>
+        <span>Trail: <strong className="mono">↑+{card.upTrailPct ?? 1}% / ↓-{card.priceDecreasePct}%</strong></span>
+        <span>Hits: <strong className="mono">{card.totalTradesCompleted}</strong></span>
       </div>
 
       {card.lastError && <div className="alert-err">{card.lastError}</div>}

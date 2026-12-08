@@ -89,6 +89,7 @@ export default function App() {
     symbol: string;
     investmentUsdt: number;
     priceDecreasePct: number;
+    upTrailPct: number;
     targetObiPct: number;
     targetRsi4h: number;
     takeProfitPct: number;
