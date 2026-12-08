@@ -289,6 +289,52 @@ async function runTests() {
   await engine.tick();
   assert.strictEqual(card2.openPositions.length, 2, 'Should buy at 45770 once indicators turn true');
 
+  // 4. Exact user scenario: Existing open Sell Limit + local bottom 45000 + +1% bounce to 45450
+  client.price = 47000;
+  client.obiBidUsd = 65000;
+  client.obiAskUsd = 35000;
+  client.rsiDirection = 'down';
+  engine.rsiCache.clear();
+
+  const card3 = await engine.createCard({
+    symbol: 'BTCUSDT',
+    investmentUsdt: 10,
+    priceDecreasePct: 0.5,
+    upTrailPct: 1.0,
+    targetObiPct: 60,
+    targetRsi4h: 40,
+    takeProfitPct: 5.0, // High TP so Sell Limit #1 stays open during crash & bounce
+    dryRun: true
+  });
+
+  // Trigger Buy #1 at 46765 (Sell Limit stays open at +5% = 49103.25)
+  client.price = 46765;
+  await engine.tick();
+  assert.strictEqual(card3.openPositions.length, 1);
+
+  // Market drops to 45000 with indicators FALSE -> Next Buy moves to 45000 - 0.5% = 44775
+  client.price = 45000;
+  client.obiBidUsd = 40000;
+  client.obiAskUsd = 60000;
+  await engine.tick();
+  assert.strictEqual(card3.openPositions.length, 1);
+  assert.strictEqual(card3.localLowPrice, 45000);
+  assert(Math.abs(card3.nextBuyTriggerPrice - 44775) < 0.01, 'Next Buy must be 45000 - 0.5% = 44775');
+
+  // Even with Sell Limit #1 still open, market bounces +1% from local bottom 45000 -> 45450!
+  // Next Buy must move UP to 45450 * 0.995 = 45222.75!
+  client.price = 45450;
+  await engine.tick();
+  assert.strictEqual(card3.referencePrice, 45450);
+  assert(Math.abs(card3.nextBuyTriggerPrice - 45222.75) < 0.01, 'Upward trail must work even with open Sell Limit');
+
+  // Price dips -0.5% to 45222.75 and indicators turn TRUE -> Buys #2!
+  client.price = 45222.75;
+  client.obiBidUsd = 65000;
+  client.obiAskUsd = 35000;
+  await engine.tick();
+  assert.strictEqual(card3.openPositions.length, 2, 'Should execute Buy #2 after upward trail + 0.5% dip');
+
   // Cleanup temp test dir
   fs.rmSync(tmpDir, { recursive: true, force: true });
   console.log('ALL TESTS PASSED SUCCESSFULLY!');

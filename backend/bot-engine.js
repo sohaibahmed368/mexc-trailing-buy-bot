@@ -248,6 +248,7 @@ class MexcDipGridEngine {
       createdAt: new Date().toISOString(),
       startPrice,
       referencePrice: startPrice,
+      localLowPrice: startPrice,
       nextBuyTriggerPrice,
       currentPrice: startPrice,
       currentObiPct: indicators.obiPct,
@@ -356,16 +357,26 @@ class MexcDipGridEngine {
         const sellChanged = await this._checkOpenSellLimits(card, livePrice);
         if (sellChanged) changed = true;
 
-        // 2. Upward Trail: if no open positions and price rises >= upTrailPct% above referencePrice, move reference & nextBuy up
+        // 2. Track local bottom & Upward Trail: works both before first buy and even when open sell limits exist
         const upTrailPct = Number.isFinite(Number(card.upTrailPct)) && Number(card.upTrailPct) > 0
           ? Number(card.upTrailPct)
           : 1.0;
 
-        if ((!card.openPositions || card.openPositions.length === 0) && livePrice >= card.referencePrice * (1 + upTrailPct / 100)) {
+        if (!Number.isFinite(card.localLowPrice) || card.localLowPrice <= 0) {
+          card.localLowPrice = Math.min(card.referencePrice || livePrice, livePrice);
+        }
+        if (livePrice < card.localLowPrice) {
+          card.localLowPrice = livePrice;
+          changed = true;
+        }
+
+        const upBase = Math.min(card.referencePrice, card.localLowPrice);
+        if (livePrice >= upBase * (1 + upTrailPct / 100)) {
           card.referencePrice = livePrice;
+          card.localLowPrice = livePrice;
           card.nextBuyTriggerPrice = livePrice * (1 - card.priceDecreasePct / 100);
           this.log(
-            `📈 [UPWARD TRAIL] ${card.symbol} rose +${upTrailPct}% to $${livePrice}. Next Buy raised to $${card.nextBuyTriggerPrice.toFixed(4)} (-${card.priceDecreasePct}%).`,
+            `📈 [UPWARD TRAIL] ${card.symbol} rose +${upTrailPct}% from $${upBase} to $${livePrice}. Next Buy raised to $${card.nextBuyTriggerPrice.toFixed(4)} (-${card.priceDecreasePct}%).`,
             'info',
             card.symbol
           );
@@ -392,7 +403,7 @@ class MexcDipGridEngine {
         };
         changed = true;
 
-        // 4. Execute Buy + Sell Limit if ALL 3 gates pass; otherwise if price hit drop target without indicator match, trail Next Buy downward
+        // 4. Execute Buy + Sell Limit if ALL 3 gates pass; otherwise if price hit drop target without indicator match, trail Next Buy downward from current price
         if (priceDropMet && obiMet && rsiMet && !this.processingCards.has(card.id)) {
           this.processingCards.add(card.id);
           try {
@@ -403,6 +414,7 @@ class MexcDipGridEngine {
           }
         } else if (priceDropMet && !(obiMet && rsiMet)) {
           card.referencePrice = livePrice;
+          card.localLowPrice = livePrice;
           card.nextBuyTriggerPrice = livePrice * (1 - card.priceDecreasePct / 100);
           card.lastCheck.priceDropMet = false;
           this.log(
@@ -513,6 +525,7 @@ class MexcDipGridEngine {
     // Update referencePrice upward to sellPrice so next buy still requires a full priceDecreasePct% drop
     if (sellPrice > card.referencePrice) {
       card.referencePrice = sellPrice;
+      card.localLowPrice = sellPrice;
       card.nextBuyTriggerPrice = card.referencePrice * (1 - card.priceDecreasePct / 100);
     }
 
@@ -555,6 +568,7 @@ class MexcDipGridEngine {
 
       card.openPositions.unshift(pos);
       card.referencePrice = buyPrice;
+      card.localLowPrice = buyPrice;
       card.nextBuyTriggerPrice = buyPrice * (1 - card.priceDecreasePct / 100);
       card.lastError = null;
 
@@ -596,6 +610,7 @@ class MexcDipGridEngine {
 
       // Immediately lock referencePrice to buyPrice so next buy cannot fire at this same level
       card.referencePrice = buyPrice;
+      card.localLowPrice = buyPrice;
       card.nextBuyTriggerPrice = buyPrice * (1 - card.priceDecreasePct / 100);
       card.lastError = null;
 
