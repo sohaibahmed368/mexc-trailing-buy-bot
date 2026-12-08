@@ -403,7 +403,9 @@ class MexcDipGridEngine {
         };
         changed = true;
 
-        // 4. Execute Buy + Sell Limit if ALL 3 gates pass; otherwise if price hit drop target without indicator match, trail Next Buy downward from current price
+        // 4. Execute Buy + Sell Limit if ALL 3 gates pass;
+        //    otherwise keep Next Buy armed inside [nextBuy*(1-D), nextBuy] and only step down when price breaks below nextBuy*(1-D)
+        const decFactor = 1 - card.priceDecreasePct / 100;
         if (priceDropMet && obiMet && rsiMet && !this.processingCards.has(card.id)) {
           this.processingCards.add(card.id);
           try {
@@ -413,16 +415,24 @@ class MexcDipGridEngine {
             this.processingCards.delete(card.id);
           }
         } else if (priceDropMet && !(obiMet && rsiMet)) {
-          card.referencePrice = livePrice;
-          card.localLowPrice = livePrice;
-          card.nextBuyTriggerPrice = livePrice * (1 - card.priceDecreasePct / 100);
-          card.lastCheck.priceDropMet = false;
-          this.log(
-            `📉 [DOWNWARD TRAIL] ${card.symbol} reached $${livePrice} without indicator match (OBI ${indicators.obiPct}% vs ≥${card.targetObiPct}%, 4h RSI ${indicators.rsi4h} vs ≤${card.targetRsi4h}). Next Buy lowered to $${card.nextBuyTriggerPrice.toFixed(4)} (-${card.priceDecreasePct}%).`,
-            'info',
-            card.symbol
-          );
-          changed = true;
+          const stepDownThreshold = card.nextBuyTriggerPrice * decFactor;
+          if (livePrice <= stepDownThreshold && decFactor > 0) {
+            let newTrigger = card.nextBuyTriggerPrice;
+            let steps = 0;
+            while (livePrice <= newTrigger * decFactor && steps < 500) {
+              newTrigger = newTrigger * decFactor;
+              steps++;
+            }
+            card.nextBuyTriggerPrice = newTrigger;
+            card.referencePrice = newTrigger / decFactor;
+            card.localLowPrice = livePrice;
+            this.log(
+              `📉 [STEP DOWN] ${card.symbol} broke below $${stepDownThreshold.toFixed(4)} at $${livePrice} (OBI ${indicators.obiPct}% vs ≥${card.targetObiPct}%, 4h RSI ${indicators.rsi4h} vs ≤${card.targetRsi4h}). Active Buy Zone shifted to <= $${newTrigger.toFixed(4)} (next step: $${(newTrigger * decFactor).toFixed(4)}).`,
+              'info',
+              card.symbol
+            );
+            changed = true;
+          }
         }
       }
 

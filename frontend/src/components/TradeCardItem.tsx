@@ -66,6 +66,9 @@ export default function TradeCardItem({ card, onToggle, onDelete }: TradeCardIte
         <div className="metric-box">
           <div className="metric-label">Next Buy (-{card.priceDecreasePct}%)</div>
           <div className="metric-val" style={{ color: '#38bdf8' }}>${fmtPrice(card.nextBuyTriggerPrice)}</div>
+          <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', marginTop: '0.1rem' }}>
+            Step ↓ &lt;= ${fmtPrice(card.nextBuyTriggerPrice * (1 - card.priceDecreasePct / 100))}
+          </div>
         </div>
       </div>
 
