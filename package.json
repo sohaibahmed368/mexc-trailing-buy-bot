@@ -1,20 +1,11 @@
 {
-  "name": "mexc-trailing-buy-bot",
-  "version": "1.0.0",
-  "description": "MEXC Trailing Stop Buy Bot with absolute price trail values",
+  "name": "mexc-dip-grid-bot",
+  "version": "2.0.0",
+  "description": "Clean MEXC Spot Dip-Buy (OBI + 4h RSI + Price Decrease Trigger) & Automatic Limit-Sell Bot",
   "main": "backend/server.js",
   "scripts": {
-    "build": "npm --prefix backend install",
     "start": "node backend/server.js",
-    "backend": "cd backend && npm start",
-    "frontend": "cd frontend && npm run dev"
-  },
-  "dependencies": {
-    "axios": "^1.7.2",
-    "cors": "^2.8.5",
-    "dotenv": "^16.4.5",
-    "express": "^4.19.2",
-    "socket.io": "^4.7.5",
-    "compression": "^1.7.4"
+    "build": "npm --prefix backend install && npm --prefix frontend install && npm --prefix frontend run build",
+    "test": "node backend/test-bot-engine.js"
   }
 }

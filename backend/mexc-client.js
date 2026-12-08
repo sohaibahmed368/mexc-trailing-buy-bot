@@ -1,120 +1,62 @@
 const crypto = require('crypto');
 const axios = require('axios');
 
+/**
+ * Clean MEXC Spot API v3 Client.
+ * Handles HMAC-SHA256 signing, server time synchronization, symbol normalization,
+ * exchange precision formatting, market data, and spot order execution.
+ */
 class MexcClient {
   constructor(apiKey = null, secretKey = null) {
     this.apiKey = apiKey;
     this.secretKey = secretKey;
     this.baseUrl = 'https://api.mexc.com';
-    this.timeOffset = 0; // Difference in ms between MEXC server time and local system clock
+    this.timeOffset = 0;
+    this.timeOffsetSynced = false;
+    this.symbolRulesCache = new Map();
   }
 
   setCredentials(apiKey, secretKey) {
-    this.apiKey = apiKey;
-    this.secretKey = secretKey;
+    this.apiKey = apiKey || null;
+    this.secretKey = secretKey || null;
   }
 
   hasCredentials() {
     return !!(this.apiKey && this.secretKey);
   }
 
-  // Synchronize local time with MEXC server time to prevent Error 700003 (recvWindow)
+  normalizeSymbol(symbol) {
+    if (!symbol) return '';
+    const sym = String(symbol).toUpperCase().trim();
+    if (sym === 'NIKEONUSDT' || sym === 'NIKEXUSDT' || sym === 'NIKEUSDT' || sym === 'NIKE' || sym === 'NKEUSDT') return 'NKEONUSDT';
+    if (sym === 'PAXGUSDT' || sym === 'PAXG') return 'GOLD(PAXG)USDT';
+    if (sym === 'XAUTUSDT' || sym === 'XAUT') return 'GOLD(XAUT)USDT';
+    if (sym === 'USOONUSDT' || sym === 'USOON') return 'OIL(USOON)USDT';
+    return sym;
+  }
+
   async syncTimeOffset() {
     try {
       const response = await axios.get(`${this.baseUrl}/api/v3/time`, { timeout: 5000 });
       if (response.data && response.data.serverTime) {
-        const mexcTime = response.data.serverTime;
-        const localTime = Date.now();
-        this.timeOffset = mexcTime - localTime;
+        this.timeOffset = response.data.serverTime - Date.now();
       }
-    } catch (e) {
-      // Fallback offset 0 if network time check fails
+    } catch (_) {
+      // Keep existing offset if time sync fails transiently
     }
   }
 
-  // Internal helper to make signed requests (GET/POST)
   async _request(method, endpoint, params = {}, isPrivate = false) {
     const url = `${this.baseUrl}${endpoint}`;
-    
-    let headers = {
+    const headers = {
       'Content-Type': 'application/json',
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      'Accept': 'application/json, text/plain, */*',
-      'Accept-Language': 'en-US,en;q=0.9'
+      'User-Agent': 'MexcDipGridBot/2.0',
+      'Accept': 'application/json'
     };
 
-    let queryParams = { ...params };
+    const queryParams = { ...params };
 
-    if (isPrivate) {
-      if (!this.apiKey || !this.secretKey) {
-        throw new Error('API Key or Secret Key is not configured.');
-      }
-      headers['X-MEXC-APIKEY'] = this.apiKey;
-      
-      // Auto-sync time offset on initial private call
-      if (!this.timeOffsetSynced) {
-        this.timeOffsetSynced = true;
-        await this.syncTimeOffset();
-      }
-
-      // Add timestamp + 60s recvWindow to private requests
-      queryParams.timestamp = Date.now() + (this.timeOffset || 0);
-      queryParams.recvWindow = 60000;
-
-      // Build query string for signing
-      const buildSignedUrl = (qParams) => {
-        const sortedKeys = Object.keys(qParams).sort();
-        const urlParams = new URLSearchParams();
-        sortedKeys.forEach(key => {
-          urlParams.append(key, qParams[key].toString());
-        });
-        const queryString = urlParams.toString();
-        const signature = crypto
-          .createHmac('sha256', this.secretKey)
-          .update(queryString)
-          .digest('hex');
-        urlParams.append('signature', signature);
-        return `${url}?${urlParams.toString()}`;
-      };
-
-      const requestUrl = buildSignedUrl(queryParams);
-      
-      try {
-        const response = await axios({
-          method,
-          url: requestUrl,
-          headers,
-          data: {},
-          timeout: 10000
-        });
-        return response.data;
-      } catch (error) {
-        let errorMsg = error.message;
-        if (error.response && error.response.data) {
-          if (typeof error.response.data === 'string' && error.response.data.includes('Access Denied')) {
-            errorMsg = 'MEXC WAF Rate Limit / Access Denied (Akamai Shield). Retrying...';
-          } else {
-            errorMsg = JSON.stringify(error.response.data);
-          }
-        }
-
-        // Auto-healing retry for Error 700003 (recvWindow time drift):
-        if (errorMsg.includes('700003') || errorMsg.includes('recvWindow')) {
-          try {
-            await this.syncTimeOffset();
-            queryParams.timestamp = Date.now() + (this.timeOffset || 0);
-            const retryUrl = buildSignedUrl(queryParams);
-            const retryRes = await axios({ method, url: retryUrl, headers, data: {}, timeout: 10000 });
-            return retryRes.data;
-          } catch (retryErr) {
-            throw new Error(`MEXC API Error: ${retryErr.message}`);
-          }
-        }
-
-        throw new Error(`MEXC API Error: ${errorMsg}`);
-      }
-    } else {
-      // Public Request
+    if (!isPrivate) {
       try {
         const response = await axios({
           method,
@@ -125,31 +67,82 @@ class MexcClient {
         });
         return response.data;
       } catch (error) {
-        let errorMsg = error.message;
-        if (error.response && error.response.data) {
-          if (typeof error.response.data === 'string' && error.response.data.includes('Access Denied')) {
-            errorMsg = 'MEXC WAF Rate Limit / Access Denied (Akamai Shield). Retrying...';
-          } else {
-            errorMsg = JSON.stringify(error.response.data);
-          }
-        }
-        throw new Error(`MEXC Public API Error: ${errorMsg}`);
+        const msg = this._extractErrorMessage(error);
+        throw new Error(`MEXC Public API Error: ${msg}`);
       }
+    }
+
+    if (!this.hasCredentials()) {
+      throw new Error('MEXC API Key or Secret Key is not configured.');
+    }
+
+    headers['X-MEXC-APIKEY'] = this.apiKey;
+    if (!this.timeOffsetSynced) {
+      this.timeOffsetSynced = true;
+      await this.syncTimeOffset();
+    }
+
+    const buildSignedUrl = (qParams) => {
+      const sortedKeys = Object.keys(qParams).sort();
+      const urlParams = new URLSearchParams();
+      sortedKeys.forEach((key) => {
+        if (qParams[key] !== undefined && qParams[key] !== null) {
+          urlParams.append(key, String(qParams[key]));
+        }
+      });
+      const queryString = urlParams.toString();
+      const signature = crypto
+        .createHmac('sha256', this.secretKey)
+        .update(queryString)
+        .digest('hex');
+      urlParams.append('signature', signature);
+      return `${url}?${urlParams.toString()}`;
+    };
+
+    queryParams.timestamp = Date.now() + (this.timeOffset || 0);
+    queryParams.recvWindow = 60000;
+
+    try {
+      const response = await axios({
+        method,
+        url: buildSignedUrl(queryParams),
+        headers,
+        data: {},
+        timeout: 10000
+      });
+      return response.data;
+    } catch (error) {
+      const msg = this._extractErrorMessage(error);
+      if (msg.includes('700003') || msg.includes('recvWindow')) {
+        await this.syncTimeOffset();
+        queryParams.timestamp = Date.now() + (this.timeOffset || 0);
+        const retryRes = await axios({
+          method,
+          url: buildSignedUrl(queryParams),
+          headers,
+          data: {},
+          timeout: 10000
+        });
+        return retryRes.data;
+      }
+      throw new Error(`MEXC API Error: ${msg}`);
     }
   }
 
-  // Symbol Alias Auto-Normalization (e.g. NIKEONUSDT -> NKEONUSDT, PAXGUSDT -> GOLD(PAXG)USDT on MEXC)
-  normalizeSymbol(symbol) {
-    if (!symbol) return '';
-    let sym = symbol.toUpperCase().trim();
-    if (sym === 'NIKEONUSDT' || sym === 'NIKEXUSDT' || sym === 'NIKEUSDT' || sym === 'NIKE' || sym === 'NKEUSDT') return 'NKEONUSDT';
-    if (sym === 'PAXGUSDT' || sym === 'PAXG') return 'GOLD(PAXG)USDT';
-    if (sym === 'XAUTUSDT' || sym === 'XAUT') return 'GOLD(XAUT)USDT';
-    if (sym === 'USOONUSDT' || sym === 'USOON') return 'OIL(USOON)USDT';
-    return sym;
+  _extractErrorMessage(error) {
+    if (error.response && error.response.data) {
+      if (typeof error.response.data === 'string') {
+        return error.response.data.includes('Access Denied')
+          ? 'MEXC WAF Rate Limit / Access Denied'
+          : error.response.data;
+      }
+      return JSON.stringify(error.response.data);
+    }
+    return error.message || 'Unknown MEXC error';
   }
 
-  // Public Endpoints
+  // --- Public Market Data ---
+
   async getTickerPrice(symbol) {
     const sym = this.normalizeSymbol(symbol);
     const data = await this._request('GET', '/api/v3/ticker/price', { symbol: sym }, false);
@@ -160,12 +153,65 @@ class MexcClient {
     return await this._request('GET', '/api/v3/ticker/price', {}, false);
   }
 
-  async getAllPrices() {
-    return await this.getAllTickerPrices();
+  async getExchangeInfo(symbol = null) {
+    const params = symbol ? { symbol: this.normalizeSymbol(symbol) } : {};
+    return await this._request('GET', '/api/v3/exchangeInfo', params, false);
   }
 
-  async getExchangeInfo() {
-    return await this._request('GET', '/api/v3/exchangeInfo', {}, false);
+  async getSymbolRules(symbol) {
+    const sym = this.normalizeSymbol(symbol);
+    if (this.symbolRulesCache.has(sym)) {
+      return this.symbolRulesCache.get(sym);
+    }
+
+    try {
+      const info = await this.getExchangeInfo(sym);
+      const entry = info && Array.isArray(info.symbols)
+        ? info.symbols.find((s) => s.symbol === sym)
+        : null;
+
+      if (entry) {
+        const rules = {
+          symbol: sym,
+          baseAsset: entry.baseAsset,
+          quoteAsset: entry.quoteAsset,
+          baseAssetPrecision: Number.isFinite(Number(entry.baseAssetPrecision)) ? Number(entry.baseAssetPrecision) : 6,
+          quotePrecision: Number.isFinite(Number(entry.quotePrecision)) ? Number(entry.quotePrecision) : 4,
+          quoteAmountPrecision: parseFloat(entry.quoteAmountPrecision || '1'),
+          baseSizePrecision: parseFloat(entry.baseSizePrecision || '0')
+        };
+        this.symbolRulesCache.set(sym, rules);
+        return rules;
+      }
+    } catch (_) {
+      // Fallback safely below
+    }
+
+    return {
+      symbol: sym,
+      baseAsset: sym.replace(/USDT$/, ''),
+      quoteAsset: 'USDT',
+      baseAssetPrecision: 6,
+      quotePrecision: 4,
+      quoteAmountPrecision: 1,
+      baseSizePrecision: 0
+    };
+  }
+
+  formatPrice(price, quotePrecision = 4) {
+    const factor = Math.pow(10, Math.max(0, Math.min(8, quotePrecision)));
+    return (Math.round(price * factor) / factor).toFixed(Math.max(0, Math.min(8, quotePrecision)));
+  }
+
+  floorQuantity(quantity, precision = 6, baseSizePrecision = 0) {
+    if (baseSizePrecision > 0) {
+      const steps = Math.floor(quantity / baseSizePrecision);
+      const stepped = steps * baseSizePrecision;
+      const decimals = (String(baseSizePrecision).split('.')[1] || '').length;
+      return parseFloat(stepped.toFixed(decimals));
+    }
+    const factor = Math.pow(10, Math.max(0, Math.min(8, precision)));
+    return Math.floor(quantity * factor) / factor;
   }
 
   async getDepth(symbol, limit = 100) {
@@ -173,74 +219,63 @@ class MexcClient {
     return await this._request('GET', '/api/v3/depth', { symbol: sym, limit }, false);
   }
 
-  async getRecentTrades(symbol, limit = 100) {
+  async getKlines(symbol, interval = '4h', limit = 100) {
     const sym = this.normalizeSymbol(symbol);
-    return await this._request('GET', '/api/v3/trades', { symbol: sym, limit }, false);
+    return await this._request('GET', '/api/v3/klines', { symbol: sym, interval, limit }, false);
   }
 
-  async getKlines(symbol, interval, limit = 500, startTime = null, endTime = null) {
-    const sym = this.normalizeSymbol(symbol);
-    const params = { symbol: sym, interval, limit };
-    if (startTime) params.startTime = startTime;
-    if (endTime) params.endTime = endTime;
-    return await this._request('GET', '/api/v3/klines', params, false);
-  }
+  // --- Private Account & Trading Endpoints ---
 
   async testConnection() {
-    // Attempt to fetch account balances to verify credentials
-    try {
-      await this.getBalances();
-      return true;
-    } catch (error) {
-      throw new Error(`API Connection failed: ${error.message}`);
-    }
+    await this.getBalances();
+    return true;
   }
 
-  // Private Endpoints
   async getBalances() {
     const data = await this._request('GET', '/api/v3/account', {}, true);
-    if (data && data.balances) {
-      return data.balances.map(b => ({
-        asset: b.asset,
-        free: parseFloat(b.free),
-        locked: parseFloat(b.locked)
-      })).filter(b => b.free > 0 || b.locked > 0);
+    if (data && Array.isArray(data.balances)) {
+      return data.balances
+        .map((b) => ({
+          asset: b.asset,
+          free: parseFloat(b.free),
+          locked: parseFloat(b.locked)
+        }))
+        .filter((b) => b.free > 0 || b.locked > 0);
     }
     return [];
   }
 
   async placeOrder({ symbol, side, type, quantity, quoteOrderQty, price }) {
     const sym = this.normalizeSymbol(symbol);
+    const upperSide = side.toUpperCase();
+    const upperType = type.toUpperCase();
+
     const params = {
       symbol: sym,
-      side: side.toUpperCase(), // BUY or SELL
-      type: type.toUpperCase()   // LIMIT or MARKET
+      side: upperSide,
+      type: upperType
     };
 
-    if (type.toUpperCase() === 'MARKET') {
-      if (side.toUpperCase() === 'BUY') {
+    if (upperType === 'MARKET') {
+      if (upperSide === 'BUY') {
         if (quoteOrderQty) {
-          params.quoteOrderQty = quoteOrderQty; // spend this amount of quote asset (e.g. USDT)
+          params.quoteOrderQty = quoteOrderQty;
         } else if (quantity) {
-          params.quantity = quantity; // buy this amount of base asset (e.g. BTC)
-        } else {
-          throw new Error('For MARKET BUY, either quantity or quoteOrderQty is required.');
-        }
-      } else {
-        // MARKET SELL
-        if (quantity) {
           params.quantity = quantity;
         } else {
-          throw new Error('For MARKET SELL, quantity is required.');
+          throw new Error('MARKET BUY requires quoteOrderQty or quantity.');
         }
+      } else {
+        if (!quantity) throw new Error('MARKET SELL requires quantity.');
+        params.quantity = quantity;
       }
-    } else if (type.toUpperCase() === 'LIMIT') {
+    } else if (upperType === 'LIMIT') {
       if (!quantity || !price) {
-        throw new Error('For LIMIT orders, both quantity and price are required.');
+        throw new Error('LIMIT order requires both quantity and price.');
       }
       params.quantity = quantity;
       params.price = price;
-      params.timeInForce = 'GTC'; // Good Til Cancelled
+      params.timeInForce = 'GTC';
     }
 
     return await this._request('POST', '/api/v3/order', params, true);
@@ -248,52 +283,22 @@ class MexcClient {
 
   async getOrder(symbol, orderId) {
     const sym = this.normalizeSymbol(symbol);
-    return await this._request('GET', '/api/v3/order', {
-      symbol: sym,
-      orderId
-    }, true);
+    return await this._request('GET', '/api/v3/order', { symbol: sym, orderId }, true);
   }
 
   async cancelOrder(symbol, orderId) {
     const sym = this.normalizeSymbol(symbol);
-    return await this._request('DELETE', '/api/v3/order', {
-      symbol: sym,
-      orderId
-    }, true);
+    return await this._request('DELETE', '/api/v3/order', { symbol: sym, orderId }, true);
   }
 
-  // Query account specific trade fee rates from MEXC API
-  async getTradeFee(symbol) {
-    if (!this.hasCredentials()) {
-      return { makerCommission: 0.0004, takerCommission: 0.0000 };
-    }
-    try {
-      const sym = this.normalizeSymbol(symbol);
-      const data = await this._request('GET', '/api/v3/tradeFee', { symbol: sym }, true);
-      if (Array.isArray(data) && data.length > 0) {
-        return {
-          makerCommission: parseFloat(data[0].makerCommission) || 0.0004,
-          takerCommission: parseFloat(data[0].takerCommission) || 0.0000
-        };
-      }
-      if (data && data.makerCommission !== undefined) {
-        return {
-          makerCommission: parseFloat(data.makerCommission) || 0.0004,
-          takerCommission: parseFloat(data.takerCommission) || 0.0000
-        };
-      }
-    } catch (err) {
-      // Fallback to user account default: 0% Taker promotion, 0.04% MX discount Maker fee
-    }
-    return { makerCommission: 0.0004, takerCommission: 0.0000 };
-  }
-
-  async getMyTrades(symbol, limit = 1000) {
+  async getOpenOrders(symbol) {
     const sym = this.normalizeSymbol(symbol);
-    return await this._request('GET', '/api/v3/myTrades', {
-      symbol: sym,
-      limit
-    }, true);
+    return await this._request('GET', '/api/v3/openOrders', { symbol: sym }, true);
+  }
+
+  async getMyTrades(symbol, limit = 500) {
+    const sym = this.normalizeSymbol(symbol);
+    return await this._request('GET', '/api/v3/myTrades', { symbol: sym, limit }, true);
   }
 }
 

@@ -1,10 +1,11 @@
 {
-  "name": "mexc-trailing-buy-bot-backend",
-  "version": "1.0.0",
-  "description": "Backend server for MEXC Trailing Stop Buy Bot",
+  "name": "mexc-dip-grid-bot-backend",
+  "version": "2.0.0",
+  "description": "Backend engine for MEXC OBI + 4h RSI Dip-Buy & Limit-Sell Bot",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node test-bot-engine.js"
   },
   "dependencies": {
     "axios": "^1.7.2",
