@@ -544,8 +544,8 @@ async function runTests() {
 
   await eng35.tick();
   assert.strictEqual(deltaEmittedCount, 35, 'All 35 cards must receive live price updates in cards_tick');
-  assert(depthCallsInTick <= 8, `Depth calls per tick must be capped <= 8 (got ${depthCallsInTick})`);
-  assert(klineCallsInTick <= 5, `Kline calls per tick must be capped <= 5 (got ${klineCallsInTick})`);
+  assert(depthCallsInTick <= 4, `Depth calls per tick must be capped <= 4 (got ${depthCallsInTick})`);
+  assert(klineCallsInTick <= 3, `Kline calls per tick must be capped <= 3 (got ${klineCallsInTick})`);
 
   // Simulate WAF error -> cooldown engages and blocks next tick from hammering MEXC
   simulateWaf = true;

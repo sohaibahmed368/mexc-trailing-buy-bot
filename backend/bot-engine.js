@@ -179,7 +179,9 @@ class MexcDipGridEngine {
 
   _triggerWafCooldown(sourceMsg) {
     this.wafConsecutiveHits = Math.min(4, (this.wafConsecutiveHits || 0) + 1);
-    const waitSec = this.wafConsecutiveHits === 1 ? 30 : (this.wafConsecutiveHits === 2 ? 60 : 90);
+    const waitSec = this.wafConsecutiveHits === 1
+      ? 60
+      : (this.wafConsecutiveHits === 2 ? 180 : 300);
     const alreadyCooling = Date.now() < this.wafCooldownUntil;
     this.wafCooldownUntil = Date.now() + waitSec * 1000;
     if (!alreadyCooling) {
@@ -515,19 +517,19 @@ class MexcDipGridEngine {
       }
 
       let depthSymbols = [];
-      if (uniqueSymbols.length <= 8) {
+      if (uniqueSymbols.length <= 4) {
         depthSymbols = uniqueSymbols;
       } else {
-        const selected = new Set(prioritySymbols.slice(0, 6));
-        for (let step = 0; step < uniqueSymbols.length && selected.size < 8; step++) {
+        const selected = new Set(prioritySymbols.slice(0, 2));
+        for (let step = 0; step < uniqueSymbols.length && selected.size < 4; step++) {
           const sym = uniqueSymbols[(this.depthCursor + step) % uniqueSymbols.length];
           selected.add(sym);
         }
-        this.depthCursor = (this.depthCursor + 6) % uniqueSymbols.length;
+        this.depthCursor = (this.depthCursor + 4) % uniqueSymbols.length;
         depthSymbols = Array.from(selected);
       }
 
-      // Identify expired RSI entries (45s TTL for >=1h, 25s for 15m; capped at 5 refreshes/tick when many symbols)
+      // Identify expired RSI entries (60s TTL for >=1h, 30s for 15m; capped at 3 refreshes/tick when many symbols)
       const expiredRsiTasks = [];
       const seenRsiKeys = new Set();
       for (const card of activeCards) {
@@ -537,7 +539,7 @@ class MexcDipGridEngine {
         if (seenRsiKeys.has(key)) continue;
         seenRsiKeys.add(key);
 
-        const ttlMs = tf === '15m' ? 25000 : 45000;
+        const ttlMs = tf === '15m' ? 30000 : 60000;
         const cached = this.rsiCache.get(key);
         if (!cached || now - cached.fetchedAt >= ttlMs) {
           const lp = priceMap.get(card.symbol);
@@ -546,14 +548,14 @@ class MexcDipGridEngine {
         }
       }
       expiredRsiTasks.sort((a, b) => a.priority - b.priority);
-      const rsiBatch = uniqueSymbols.length <= 8 ? expiredRsiTasks : expiredRsiTasks.slice(0, 5);
+      const rsiBatch = uniqueSymbols.length <= 4 ? expiredRsiTasks : expiredRsiTasks.slice(0, 3);
 
       const symbolsNeeding60m = Array.from(new Set(
         rsiBatch.filter((t) => t.tf === '1h' || t.tf === '2h' || t.tf === '3h').map((t) => t.symbol)
       ));
 
-      // Polite paced fetching (concurrency 2, 60ms spacing) to prevent MEXC Akamai WAF blocks
-      await this._runWithConcurrency(depthSymbols, 2, async (sym) => {
+      // Strictly sequential paced fetching (concurrency 1, 80ms gap) so Akamai WAF never sees bursts
+      await this._runWithConcurrency(depthSymbols, 1, async (sym) => {
         if (Date.now() < this.wafCooldownUntil) return;
         try {
           const depth = await this.mexcClient.getDepth(sym, 100);
@@ -566,10 +568,10 @@ class MexcDipGridEngine {
             this._triggerWafCooldown(msg);
           }
         }
-      }, 60);
+      }, 80);
 
       if (symbolsNeeding60m.length > 0 && Date.now() >= this.wafCooldownUntil) {
-        await this._runWithConcurrency(symbolsNeeding60m, 2, async (sym) => {
+        await this._runWithConcurrency(symbolsNeeding60m, 1, async (sym) => {
           if (Date.now() < this.wafCooldownUntil) return;
           try {
             const needs360 = rsiBatch.some((t) => t.symbol === sym && t.tf === '3h');
@@ -583,11 +585,11 @@ class MexcDipGridEngine {
               this._triggerWafCooldown(msg);
             }
           }
-        }, 60);
+        }, 80);
       }
 
       if (rsiBatch.length > 0 && Date.now() >= this.wafCooldownUntil) {
-        await this._runWithConcurrency(rsiBatch, 2, async ({ symbol, tf, key }) => {
+        await this._runWithConcurrency(rsiBatch, 1, async ({ symbol, tf, key }) => {
           if (Date.now() < this.wafCooldownUntil) return;
           try {
             const klines = await this._fetchKlinesForTimeframe(symbol, tf, kline60mCache);
@@ -599,7 +601,7 @@ class MexcDipGridEngine {
               this._triggerWafCooldown(msg);
             }
           }
-        }, 60);
+        }, 80);
       }
 
       // Check open Sell Limits (only when near TP or every 15s to save API calls)
@@ -615,7 +617,7 @@ class MexcDipGridEngine {
           (now - (this.posCheckCache.get(p.id) || 0) >= 15000)
         );
       });
-      await this._runWithConcurrency(cardsWithOpen, 2, async (card) => {
+      await this._runWithConcurrency(cardsWithOpen, 1, async (card) => {
         if (Date.now() < this.wafCooldownUntil) return;
         const livePrice = priceMap.get(card.symbol);
         if (!Number.isFinite(livePrice) || livePrice <= 0) return;

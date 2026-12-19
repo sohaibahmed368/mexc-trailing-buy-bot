@@ -71,6 +71,7 @@ let symbolsCache = [
 ];
 
 setTimeout(async () => {
+  if (Date.now() < engine.wafCooldownUntil) return;
   try {
     const info = await mexcClient.getExchangeInfo();
     if (info && Array.isArray(info.symbols)) {
@@ -83,7 +84,7 @@ setTimeout(async () => {
   } catch (err) {
     engine.log(`Using fallback symbols list (${err.message}).`, 'info');
   }
-}, 2000);
+}, 20000);
 
 // --- Health & Keep-Alive ---
 app.get('/health', (req, res) => {
