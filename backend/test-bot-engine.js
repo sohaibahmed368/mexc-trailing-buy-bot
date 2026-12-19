@@ -3,6 +3,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { calculateOrderBookIndex, calculateRsi, aggregateKlinesToHours } = require('./indicators');
+const { decodeLimitDepthProtobuf } = require('./mexc-ws-depth');
 const MexcDipGridEngine = require('./bot-engine');
 
 class MockMexcClient {
@@ -557,7 +558,46 @@ async function runTests() {
   await eng35.tick();
   assert.strictEqual(deltaEmittedCount, 35, 'All 35 cards must receive live price updates in cards_tick');
   assert(depthCallsInTick <= 4, `Depth calls per tick must be capped <= 4 (got ${depthCallsInTick})`);
-  assert(klineCallsInTick <= 3, `Kline calls per tick must be capped <= 3 (got ${klineCallsInTick})`);
+  assert(klineCallsInTick <= 4, `Kline calls per tick must be capped <= 4 (got ${klineCallsInTick})`);
+
+  // Inject fresh WS OBI for all 35 symbols -> 0 REST depth calls & all 35 cards get exact WS OBI immediately!
+  depthCallsInTick = 0;
+  syms35.forEach((sym, idx) => {
+    eng35.wsDepth.latestObi.set(sym, {
+      obiPct: 60 + (idx % 10),
+      bidUsd: 60000,
+      askUsd: 40000,
+      bestBid: 100,
+      bestAsk: 101,
+      fetchedAt: Date.now(),
+      source: 'ws'
+    });
+  });
+  await eng35.tick();
+  assert.strictEqual(depthCallsInTick, 0, 'Fresh WS OBI must eliminate REST /depth calls');
+  assert.strictEqual(eng35.cards[0].currentObiPct, 60);
+  assert.strictEqual(eng35.cards[34].currentObiPct, 64);
+
+  // Verify protobuf depth decoder on synthetic MEXC PushDataV3ApiWrapper payload
+  const encodeVarint = (n) => {
+    const out = [];
+    let v = n;
+    while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v >>= 7; }
+    out.push(v);
+    return Buffer.from(out);
+  };
+  const ldField = (fieldNo, buf) => Buffer.concat([encodeVarint((fieldNo << 3) | 2), encodeVarint(buf.length), buf]);
+  const item = (p, q) => Buffer.concat([ldField(1, Buffer.from(p)), ldField(2, Buffer.from(q))]);
+  const limitDepths = Buffer.concat([ldField(1, item('50001', '2')), ldField(2, item('50000', '3'))]);
+  const wrapper = Buffer.concat([
+    ldField(1, Buffer.from('spot@public.limit.depth.v3.api.pb@BTCUSDT@20')),
+    ldField(3, Buffer.from('BTCUSDT')),
+    ldField(313, limitDepths)
+  ]);
+  const decodedProto = decodeLimitDepthProtobuf(wrapper);
+  assert.strictEqual(decodedProto.symbol, 'BTCUSDT');
+  assert.strictEqual(decodedProto.asks[0][0], 50001);
+  assert.strictEqual(decodedProto.bids[0][0], 50000);
 
   // Verify live RSI recalculates in-memory on price movement with 0 extra kline API calls for COIN1USDT
   const rsiCard = eng35.cards[0];

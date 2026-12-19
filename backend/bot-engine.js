@@ -6,6 +6,7 @@ const {
   normalizeRsiTimeframe,
   aggregateKlinesToHours
 } = require('./indicators');
+const { MexcWsDepthManager } = require('./mexc-ws-depth');
 
 /**
  * MexcDipGridEngine
@@ -44,8 +45,15 @@ class MexcDipGridEngine {
     this.wafConsecutiveHits = 0;
     this.logsSaveTimer = null;
     this.cardsSaveTimer = null;
+    this.wsDepth = new MexcWsDepthManager((msg) => this.log(`[WS DEPTH] ${msg}`, 'warning'));
 
     this._initStorage();
+  }
+
+  _syncWsDepth() {
+    if (!this.isRunning || !this.wsDepth) return;
+    const activeSymbols = Array.from(new Set(this.cards.filter((c) => c.active).map((c) => c.symbol)));
+    this.wsDepth.syncSymbols(activeSymbols);
   }
 
   _initStorage() {
@@ -208,6 +216,7 @@ class MexcDipGridEngine {
   start() {
     this.stop();
     this.isRunning = true;
+    this._syncWsDepth();
     const scheduleNext = (delayMs) => {
       if (!this.isRunning) return;
       this.intervalId = setTimeout(async () => {
@@ -228,6 +237,9 @@ class MexcDipGridEngine {
 
   stop() {
     this.isRunning = false;
+    if (this.wsDepth) {
+      this.wsDepth.stop();
+    }
     if (this.intervalId) {
       clearTimeout(this.intervalId);
       this.intervalId = null;
@@ -440,6 +452,7 @@ class MexcDipGridEngine {
 
     this.cards.unshift(card);
     this._saveCards();
+    this._syncWsDepth();
     this.emitCards();
 
     this.log(
@@ -456,6 +469,7 @@ class MexcDipGridEngine {
     if (!card) throw new Error('Card not found.');
     card.active = !card.active;
     this._saveCards();
+    this._syncWsDepth();
     this.emitCards();
     this.log(
       `Card ${card.symbol} ${card.active ? 'RESUMED' : 'PAUSED'}.`,
@@ -485,6 +499,7 @@ class MexcDipGridEngine {
 
     this.cards.splice(idx, 1);
     this._saveCards();
+    this._syncWsDepth();
     this.emitCards();
     this.log(`Removed card for ${card.symbol}.`, 'info', card.symbol);
   }
@@ -527,9 +542,19 @@ class MexcDipGridEngine {
       const depthCache = new Map();
       const kline60mCache = new Map();
 
-      // Identify priority symbols (near buy trigger or never fetched) + round-robin depth batch (max 8 per tick)
+      // Use real-time WebSocket depth for all symbols when fresh; only fallback to REST depth for symbols without fresh WS OBI
+      const symbolsNeedingRestDepth = uniqueSymbols.filter((sym) => {
+        const wsObi = this.wsDepth ? this.wsDepth.getFreshObi(sym, 15000) : null;
+        if (wsObi) {
+          this.obiCache.set(sym, wsObi);
+          return false;
+        }
+        return true;
+      });
+
       const prioritySymbols = [];
       for (const card of activeCards) {
+        if (!symbolsNeedingRestDepth.includes(card.symbol)) continue;
         const lp = priceMap.get(card.symbol);
         if (!Number.isFinite(lp) || lp <= 0) continue;
         const trig = this._computeNextBuyTrigger(card);
@@ -539,19 +564,19 @@ class MexcDipGridEngine {
       }
 
       let depthSymbols = [];
-      if (uniqueSymbols.length <= 4) {
-        depthSymbols = uniqueSymbols;
+      if (symbolsNeedingRestDepth.length <= 4) {
+        depthSymbols = symbolsNeedingRestDepth;
       } else {
         const selected = new Set(prioritySymbols.slice(0, 2));
-        for (let step = 0; step < uniqueSymbols.length && selected.size < 4; step++) {
-          const sym = uniqueSymbols[(this.depthCursor + step) % uniqueSymbols.length];
+        for (let step = 0; step < symbolsNeedingRestDepth.length && selected.size < 4; step++) {
+          const sym = symbolsNeedingRestDepth[(this.depthCursor + step) % symbolsNeedingRestDepth.length];
           selected.add(sym);
         }
-        this.depthCursor = (this.depthCursor + 4) % uniqueSymbols.length;
+        this.depthCursor = (this.depthCursor + 4) % symbolsNeedingRestDepth.length;
         depthSymbols = Array.from(selected);
       }
 
-      // Identify expired RSI entries (60s TTL for >=1h, 30s for 15m; capped at 3 refreshes/tick when many symbols)
+      // Identify expired RSI entries (60s TTL for >=1h, 30s for 15m; warm up uncached faster while capping per-tick calls)
       const expiredRsiTasks = [];
       const seenRsiKeys = new Set();
       for (const card of activeCards) {
@@ -570,7 +595,7 @@ class MexcDipGridEngine {
         }
       }
       expiredRsiTasks.sort((a, b) => a.priority - b.priority);
-      const rsiBatch = uniqueSymbols.length <= 4 ? expiredRsiTasks : expiredRsiTasks.slice(0, 3);
+      const rsiBatch = uniqueSymbols.length <= 4 ? expiredRsiTasks : expiredRsiTasks.slice(0, 4);
 
       const symbolsNeeding60m = Array.from(new Set(
         rsiBatch.filter((t) => t.tf === '1h' || t.tf === '2h' || t.tf === '3h').map((t) => t.symbol)
@@ -684,9 +709,10 @@ class MexcDipGridEngine {
           structuralChanged = true;
         }
 
-        // Read cached/refreshed OBI and selected-timeframe RSI
+        // Read live WS / cached OBI and live-price-recalculated RSI
         const rsiTf = card.rsiTimeframe || '4h';
-        const cachedObi = this.obiCache.get(card.symbol);
+        const wsObi = this.wsDepth ? this.wsDepth.getFreshObi(card.symbol, 15000) : null;
+        const cachedObi = wsObi || this.obiCache.get(card.symbol);
         const obiData = depthCache.has(card.symbol)
           ? calculateOrderBookIndex(depthCache.get(card.symbol))
           : (cachedObi || { obiPct: card.currentObiPct || 50.0, bidUsd: card.bidUsd || 0, askUsd: card.askUsd || 0 });
