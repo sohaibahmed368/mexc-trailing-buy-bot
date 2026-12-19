@@ -87,7 +87,12 @@ setTimeout(async () => {
 
 // --- Health & Keep-Alive ---
 app.get('/health', (req, res) => {
-  res.json({ status: 'ok', uptime: Math.floor(process.uptime()), cards: engine.getCards().length });
+  res.json({
+    status: 'ok',
+    uptime: Math.floor(process.uptime()),
+    cards: engine.getCards().length,
+    lastTickMs: engine.lastTickDurationMs
+  });
 });
 
 app.get('/api/ping', (req, res) => {

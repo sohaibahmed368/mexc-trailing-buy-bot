@@ -1,5 +1,12 @@
 const crypto = require('crypto');
+const https = require('https');
 const axios = require('axios');
+
+const keepAliveAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 24,
+  keepAliveMsecs: 30000
+});
 
 /**
  * Clean MEXC Spot API v3 Client.
@@ -63,6 +70,7 @@ class MexcClient {
           url,
           params: queryParams,
           headers,
+          httpsAgent: keepAliveAgent,
           timeout: 10000
         });
         return response.data;
@@ -108,6 +116,7 @@ class MexcClient {
         url: buildSignedUrl(queryParams),
         headers,
         data: {},
+        httpsAgent: keepAliveAgent,
         timeout: 10000
       });
       return response.data;
@@ -121,6 +130,7 @@ class MexcClient {
           url: buildSignedUrl(queryParams),
           headers,
           data: {},
+          httpsAgent: keepAliveAgent,
           timeout: 10000
         });
         return retryRes.data;

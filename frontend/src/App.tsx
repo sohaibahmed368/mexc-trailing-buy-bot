@@ -75,6 +75,16 @@ export default function App() {
     socket.on('connect', () => setWsConnected(true));
     socket.on('disconnect', () => setWsConnected(false));
     socket.on('cards_update', (updatedCards: BotCard[]) => setCards(updatedCards));
+    socket.on('cards_tick', (deltas: Array<Partial<BotCard> & { id: string }>) => {
+      setCards((prev) => {
+        if (prev.length === 0) return prev;
+        const map = new Map(deltas.map((d) => [d.id, d]));
+        return prev.map((c) => {
+          const d = map.get(c.id);
+          return d ? { ...c, ...d } : c;
+        });
+      });
+    });
     socket.on('logs_init', (initialLogs: LogEntry[]) => setLogs(initialLogs));
     socket.on('log_new', (newLog: LogEntry) => {
       setLogs((prev) => [newLog, ...prev].slice(0, 150));

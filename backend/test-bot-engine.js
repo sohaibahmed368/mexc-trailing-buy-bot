@@ -484,7 +484,8 @@ async function runTests() {
   assert(!client.requestedKlineIntervals.includes('2h'), '2h must aggregate from 60m');
   assert(!client.requestedKlineIntervals.includes('3h'), '3h must aggregate from 60m');
 
-  // Cleanup temp test dir
+  // Stop timers & cleanup temp test dir
+  engine.stop();
   fs.rmSync(tmpDir, { recursive: true, force: true });
   console.log('ALL TESTS PASSED SUCCESSFULLY!');
 }

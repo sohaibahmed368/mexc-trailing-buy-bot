@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { Pause, Play, Trash2 } from 'lucide-react';
 import type { BotCard } from '../types';
 
@@ -14,7 +15,7 @@ function fmtPrice(val: number) {
   return val.toFixed(6);
 }
 
-export default function TradeCardItem({ card, onToggle, onDelete }: TradeCardItemProps) {
+function TradeCardItem({ card, onToggle, onDelete }: TradeCardItemProps) {
   const dropDonePct = card.referencePrice > 0
     ? ((card.referencePrice - card.currentPrice) / card.referencePrice) * 100
     : 0;
@@ -154,3 +155,5 @@ export default function TradeCardItem({ card, onToggle, onDelete }: TradeCardIte
     </div>
   );
 }
+
+export default memo(TradeCardItem);

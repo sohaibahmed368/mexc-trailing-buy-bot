@@ -32,10 +32,13 @@ class MexcDipGridEngine {
     this.logs = [];
     this.pollIntervalMs = 2500;
     this.intervalId = null;
+    this.isRunning = false;
     this.isTickRunning = false;
+    this.lastTickDurationMs = 0;
     this.processingCards = new Set();
-    this.rsiCache = new Map(); // symbol -> { rsi4h, fetchedAt }
+    this.rsiCache = new Map(); // symbol:tf -> { rsi, fetchedAt }
     this.logsSaveTimer = null;
+    this.cardsSaveTimer = null;
 
     this._initStorage();
   }
@@ -78,6 +81,10 @@ class MexcDipGridEngine {
   }
 
   _saveCards() {
+    if (this.cardsSaveTimer) {
+      clearTimeout(this.cardsSaveTimer);
+      this.cardsSaveTimer = null;
+    }
     try {
       const json = JSON.stringify(this.cards, null, 2);
       const tmpPath = `${this.cardsPath}.tmp`;
@@ -87,6 +94,14 @@ class MexcDipGridEngine {
     } catch (err) {
       console.error('Failed to persist cards:', err.message);
     }
+  }
+
+  _scheduleCardsSave(delayMs = 5000) {
+    if (this.cardsSaveTimer) return;
+    this.cardsSaveTimer = setTimeout(() => {
+      this.cardsSaveTimer = null;
+      this._saveCards();
+    }, delayMs);
   }
 
   _scheduleLogsSave() {
@@ -123,6 +138,37 @@ class MexcDipGridEngine {
     }
   }
 
+  emitCardDeltas(cardsSubset) {
+    if (!this.io || !Array.isArray(cardsSubset) || cardsSubset.length === 0) return;
+    const deltas = cardsSubset.map((c) => ({
+      id: c.id,
+      currentPrice: c.currentPrice,
+      referencePrice: c.referencePrice,
+      localLowPrice: c.localLowPrice,
+      nextBuyTriggerPrice: c.nextBuyTriggerPrice,
+      currentObiPct: c.currentObiPct,
+      bidUsd: c.bidUsd,
+      askUsd: c.askUsd,
+      currentRsi4h: c.currentRsi4h,
+      rsiTimeframe: c.rsiTimeframe,
+      lastCheck: c.lastCheck,
+      lastError: c.lastError
+    }));
+    this.io.emit('cards_tick', deltas);
+  }
+
+  async _runWithConcurrency(items, concurrency, workerFn) {
+    if (!Array.isArray(items) || items.length === 0) return;
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+      while (idx < items.length) {
+        const current = items[idx++];
+        await workerFn(current);
+      }
+    });
+    await Promise.all(workers);
+  }
+
   getCards() {
     return this.cards;
   }
@@ -140,19 +186,39 @@ class MexcDipGridEngine {
   }
 
   start() {
-    if (this.intervalId) clearInterval(this.intervalId);
-    this.intervalId = setInterval(() => {
-      this.tick().catch((err) => {
-        this.log(`Engine tick error: ${err.message}`, 'error');
-      });
-    }, this.pollIntervalMs);
+    this.stop();
+    this.isRunning = true;
+    const scheduleNext = (delayMs) => {
+      if (!this.isRunning) return;
+      this.intervalId = setTimeout(async () => {
+        const startedAt = Date.now();
+        try {
+          await this.tick();
+        } catch (err) {
+          this.log(`Engine tick error: ${err.message}`, 'error');
+        }
+        const elapsed = Date.now() - startedAt;
+        const nextDelay = Math.max(250, this.pollIntervalMs - elapsed);
+        scheduleNext(nextDelay);
+      }, delayMs);
+    };
+    scheduleNext(this.pollIntervalMs);
     this.log(`Dip-Grid Engine started (polling every ${(this.pollIntervalMs / 1000).toFixed(1)}s).`, 'success');
   }
 
   stop() {
+    this.isRunning = false;
     if (this.intervalId) {
-      clearInterval(this.intervalId);
+      clearTimeout(this.intervalId);
       this.intervalId = null;
+    }
+    if (this.cardsSaveTimer) {
+      clearTimeout(this.cardsSaveTimer);
+      this.cardsSaveTimer = null;
+    }
+    if (this.logsSaveTimer) {
+      clearTimeout(this.logsSaveTimer);
+      this.logsSaveTimer = null;
     }
   }
 
@@ -387,25 +453,91 @@ class MexcDipGridEngine {
     if (activeCards.length === 0) return;
 
     this.isTickRunning = true;
+    const tickStartedAt = Date.now();
     try {
-      const priceMap = new Map();
-      try {
-        const allPrices = await this.mexcClient.getAllTickerPrices();
-        if (Array.isArray(allPrices)) {
-          allPrices.forEach((p) => {
-            if (p && p.symbol && p.price) {
-              priceMap.set(p.symbol, parseFloat(p.price));
-            }
-          });
-        }
-      } catch (err) {
-        this.log(`Failed fetching ticker prices: ${err.message}`, 'warning');
-        return;
-      }
-
+      const uniqueSymbols = Array.from(new Set(activeCards.map((c) => c.symbol)));
       const depthCache = new Map();
       const kline60mCache = new Map();
-      let changed = false;
+      const priceMap = new Map();
+
+      // Identify which (symbol, tf) RSI entries need refreshing (15s TTL)
+      const now = Date.now();
+      const expiredRsiTasks = [];
+      const seenRsiKeys = new Set();
+      const symbolsNeeding60m = new Set();
+
+      for (const card of activeCards) {
+        const tf = normalizeRsiTimeframe(card.rsiTimeframe) || '4h';
+        card.rsiTimeframe = tf;
+        const key = `${card.symbol}:${tf}`;
+        if (seenRsiKeys.has(key)) continue;
+        seenRsiKeys.add(key);
+
+        const cached = this.rsiCache.get(key);
+        if (!cached || now - cached.fetchedAt >= 15000) {
+          expiredRsiTasks.push({ symbol: card.symbol, tf, key });
+          if (tf === '1h' || tf === '2h' || tf === '3h') {
+            symbolsNeeding60m.add(card.symbol);
+          }
+        }
+      }
+
+      // Fetch ticker prices, 100-depth order books, and expired 60m/kline series in parallel
+      const tickerPromise = this.mexcClient.getAllTickerPrices()
+        .then((allPrices) => {
+          if (Array.isArray(allPrices)) {
+            allPrices.forEach((p) => {
+              if (p && p.symbol && p.price) {
+                priceMap.set(p.symbol, parseFloat(p.price));
+              }
+            });
+          }
+          return true;
+        })
+        .catch((err) => {
+          this.log(`Failed fetching ticker prices: ${err.message}`, 'warning');
+          return false;
+        });
+
+      const depthPromise = this._runWithConcurrency(uniqueSymbols, 8, async (sym) => {
+        try {
+          const depth = await this.mexcClient.getDepth(sym, 100);
+          depthCache.set(sym, depth);
+        } catch (_) {}
+      });
+
+      const k60Promise = this._runWithConcurrency(Array.from(symbolsNeeding60m), 6, async (sym) => {
+        try {
+          const needs360 = expiredRsiTasks.some((t) => t.symbol === sym && t.tf === '3h');
+          const needs240 = expiredRsiTasks.some((t) => t.symbol === sym && t.tf === '2h');
+          const limit = needs360 ? 360 : (needs240 ? 240 : 100);
+          const k60 = await this.mexcClient.getKlines(sym, '60m', limit);
+          kline60mCache.set(sym, k60);
+        } catch (_) {}
+      });
+
+      const [tickerOk] = await Promise.all([tickerPromise, depthPromise, k60Promise]);
+      if (!tickerOk) return;
+
+      // Compute / fetch remaining expired RSI timeframes in parallel
+      await this._runWithConcurrency(expiredRsiTasks, 6, async ({ symbol, tf, key }) => {
+        try {
+          const klines = await this._fetchKlinesForTimeframe(symbol, tf, kline60mCache);
+          const rsi = calculateRsi(klines, 14);
+          this.rsiCache.set(key, { rsi, fetchedAt: Date.now() });
+        } catch (_) {}
+      });
+
+      // Check open Sell Limits across all cards with open positions in parallel
+      let structuralChanged = false;
+      let tickChanged = false;
+      const cardsWithOpen = activeCards.filter((c) => Array.isArray(c.openPositions) && c.openPositions.length > 0);
+      await this._runWithConcurrency(cardsWithOpen, 6, async (card) => {
+        const livePrice = priceMap.get(card.symbol);
+        if (!Number.isFinite(livePrice) || livePrice <= 0) return;
+        const sellChanged = await this._checkOpenSellLimits(card, livePrice);
+        if (sellChanged) structuralChanged = true;
+      });
 
       for (const card of activeCards) {
         const livePrice = priceMap.get(card.symbol);
@@ -413,14 +545,10 @@ class MexcDipGridEngine {
 
         if (card.currentPrice !== livePrice) {
           card.currentPrice = livePrice;
-          changed = true;
+          tickChanged = true;
         }
 
-        // 1. Check all open Sell Limit orders on MEXC
-        const sellChanged = await this._checkOpenSellLimits(card, livePrice);
-        if (sellChanged) changed = true;
-
-        // 2. Track local bottom & Upward Trail: works both before first buy and even when open sell limits exist
+        // Track local bottom & Upward Trail: works both before first buy and even when open sell limits exist
         const upTrailPct = Number.isFinite(Number(card.upTrailPct)) && Number(card.upTrailPct) > 0
           ? Number(card.upTrailPct)
           : 1.0;
@@ -430,7 +558,7 @@ class MexcDipGridEngine {
         }
         if (livePrice < card.localLowPrice) {
           card.localLowPrice = livePrice;
-          changed = true;
+          tickChanged = true;
         }
 
         const upBase = Math.min(card.referencePrice, card.localLowPrice);
@@ -443,22 +571,26 @@ class MexcDipGridEngine {
             'info',
             card.symbol
           );
-          changed = true;
+          structuralChanged = true;
         }
 
-        // 3. Refresh live MEXC OBI and selected-timeframe RSI
-        const rsiTf = normalizeRsiTimeframe(card.rsiTimeframe) || '4h';
-        card.rsiTimeframe = rsiTf;
-        const indicators = await this._getSymbolIndicators(card.symbol, depthCache, rsiTf, kline60mCache);
-        card.currentObiPct = indicators.obiPct;
-        card.bidUsd = indicators.bidUsd;
-        card.askUsd = indicators.askUsd;
-        card.currentRsi4h = indicators.rsi;
+        // Read pre-fetched OBI and selected-timeframe RSI
+        const rsiTf = card.rsiTimeframe || '4h';
+        const obiData = depthCache.has(card.symbol)
+          ? calculateOrderBookIndex(depthCache.get(card.symbol))
+          : { obiPct: card.currentObiPct || 50.0, bidUsd: card.bidUsd || 0, askUsd: card.askUsd || 0 };
+        const cachedRsi = this.rsiCache.get(`${card.symbol}:${rsiTf}`);
+        const rsiVal = cachedRsi ? cachedRsi.rsi : (card.currentRsi4h || 50.0);
+
+        card.currentObiPct = obiData.obiPct;
+        card.bidUsd = obiData.bidUsd;
+        card.askUsd = obiData.askUsd;
+        card.currentRsi4h = rsiVal;
         card.nextBuyTriggerPrice = this._computeNextBuyTrigger(card);
 
         const priceDropMet = livePrice <= card.nextBuyTriggerPrice;
-        const obiMet = indicators.obiPct >= card.targetObiPct;
-        const rsiMet = indicators.rsi <= card.targetRsi4h;
+        const obiMet = obiData.obiPct >= card.targetObiPct;
+        const rsiMet = rsiVal <= card.targetRsi4h;
 
         card.lastCheck = {
           priceDropMet,
@@ -466,16 +598,16 @@ class MexcDipGridEngine {
           rsiMet,
           checkedAt: new Date().toISOString()
         };
-        changed = true;
+        tickChanged = true;
 
-        // 4. Execute Buy + Sell Limit if ALL 3 gates pass;
-        //    otherwise keep Next Buy armed inside [nextBuy*(1-D), nextBuy] and only step down when price breaks below nextBuy*(1-D)
+        // Execute Buy + Sell Limit if ALL 3 gates pass;
+        // otherwise keep Next Buy armed inside [nextBuy*(1-D), nextBuy] and only step down when price breaks below nextBuy*(1-D)
         const decFactor = 1 - card.priceDecreasePct / 100;
         if (priceDropMet && obiMet && rsiMet && !this.processingCards.has(card.id)) {
           this.processingCards.add(card.id);
           try {
             const executed = await this._executeBuyAndPlaceSellLimit(card, livePrice);
-            if (executed) changed = true;
+            if (executed) structuralChanged = true;
           } finally {
             this.processingCards.delete(card.id);
           }
@@ -492,20 +624,24 @@ class MexcDipGridEngine {
             card.referencePrice = newTrigger / decFactor;
             card.localLowPrice = livePrice;
             this.log(
-              `📉 [STEP DOWN] ${card.symbol} broke below $${stepDownThreshold.toFixed(4)} at $${livePrice} (OBI ${indicators.obiPct}% vs ≥${card.targetObiPct}%, ${rsiTf} RSI ${indicators.rsi} vs ≤${card.targetRsi4h}). Active Buy Zone shifted to <= $${newTrigger.toFixed(4)} (next step: $${(newTrigger * decFactor).toFixed(4)}).`,
+              `📉 [STEP DOWN] ${card.symbol} broke below $${stepDownThreshold.toFixed(4)} at $${livePrice} (OBI ${obiData.obiPct}% vs ≥${card.targetObiPct}%, ${rsiTf} RSI ${rsiVal} vs ≤${card.targetRsi4h}). Active Buy Zone shifted to <= $${newTrigger.toFixed(4)} (next step: $${(newTrigger * decFactor).toFixed(4)}).`,
               'info',
               card.symbol
             );
-            changed = true;
+            structuralChanged = true;
           }
         }
       }
 
-      if (changed) {
+      if (structuralChanged) {
         this._saveCards();
         this.emitCards();
+      } else if (tickChanged) {
+        this._scheduleCardsSave(5000);
+        this.emitCardDeltas(activeCards);
       }
     } finally {
+      this.lastTickDurationMs = Date.now() - tickStartedAt;
       this.isTickRunning = false;
     }
   }
