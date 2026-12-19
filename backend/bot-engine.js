@@ -289,6 +289,27 @@ class MexcDipGridEngine {
     return await this.mexcClient.getKlines(symbol, '4h', 100);
   }
 
+  _extractClosedCloses(klines) {
+    if (!Array.isArray(klines) || klines.length < 2) return [];
+    return klines
+      .slice(0, -1)
+      .map((k) => parseFloat(Array.isArray(k) ? k[4] : k))
+      .filter((c) => Number.isFinite(c) && c > 0);
+  }
+
+  _computeLiveRsi(cacheEntry, livePrice = null, fallbackRsi = 50.0) {
+    if (!cacheEntry) return fallbackRsi;
+    if (
+      Array.isArray(cacheEntry.closedCloses) &&
+      cacheEntry.closedCloses.length >= 14 &&
+      Number.isFinite(livePrice) &&
+      livePrice > 0
+    ) {
+      return calculateRsi([...cacheEntry.closedCloses, livePrice], 14);
+    }
+    return cacheEntry.rsi !== undefined ? cacheEntry.rsi : fallbackRsi;
+  }
+
   async _getSymbolIndicators(symbol, depthCache = null, rsiTimeframe = '4h', kline60mCache = null) {
     let obiData = { obiPct: 50.0, bidUsd: 0, askUsd: 0, bestBid: 0, bestAsk: 0 };
     try {
@@ -314,7 +335,8 @@ class MexcDipGridEngine {
       try {
         const klines = await this._fetchKlinesForTimeframe(symbol, tf, kline60mCache);
         rsiValue = calculateRsi(klines, 14);
-        this.rsiCache.set(cacheKey, { rsi: rsiValue, fetchedAt: now });
+        const closedCloses = this._extractClosedCloses(klines);
+        this.rsiCache.set(cacheKey, { rsi: rsiValue, closedCloses, fetchedAt: now });
       } catch (_) {
         if (cached) rsiValue = cached.rsi;
       }
@@ -594,7 +616,8 @@ class MexcDipGridEngine {
           try {
             const klines = await this._fetchKlinesForTimeframe(symbol, tf, kline60mCache);
             const rsi = calculateRsi(klines, 14);
-            this.rsiCache.set(key, { rsi, fetchedAt: Date.now() });
+            const closedCloses = this._extractClosedCloses(klines);
+            this.rsiCache.set(key, { rsi, closedCloses, fetchedAt: Date.now() });
           } catch (err) {
             const msg = err.message || '';
             if (msg.includes('Access Denied') || msg.includes('WAF') || msg.includes('403') || msg.includes('429')) {
@@ -668,7 +691,7 @@ class MexcDipGridEngine {
           ? calculateOrderBookIndex(depthCache.get(card.symbol))
           : (cachedObi || { obiPct: card.currentObiPct || 50.0, bidUsd: card.bidUsd || 0, askUsd: card.askUsd || 0 });
         const cachedRsi = this.rsiCache.get(`${card.symbol}:${rsiTf}`);
-        const rsiVal = cachedRsi ? cachedRsi.rsi : (card.currentRsi4h || 50.0);
+        const rsiVal = this._computeLiveRsi(cachedRsi, livePrice, card.currentRsi4h || 50.0);
 
         card.currentObiPct = obiData.obiPct;
         card.bidUsd = obiData.bidUsd;

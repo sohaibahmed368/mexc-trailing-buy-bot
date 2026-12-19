@@ -103,6 +103,11 @@ function TradeCardItem({ card, onToggle, onDelete }: TradeCardItemProps) {
         <span>TP: <strong className="mono">+{card.takeProfitPct}%</strong></span>
         <span>Trail: <strong className="mono">↑+{card.upTrailPct ?? 1}% / ↓-{card.priceDecreasePct}%</strong></span>
         <span>Hits: <strong className="mono">{card.totalTradesCompleted}</strong></span>
+        {card.lastCheck?.checkedAt && (
+          <span className="mono" style={{ color: 'var(--text-muted)' }}>
+            {new Date(card.lastCheck.checkedAt).toLocaleTimeString()}
+          </span>
+        )}
       </div>
 
       {card.lastError && <div className="alert-err">{card.lastError}</div>}

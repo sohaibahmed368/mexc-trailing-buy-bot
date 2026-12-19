@@ -43,15 +43,16 @@ class MockMexcClient {
 
   async getKlines(symbol, interval = '4h', limit = 100) {
     this.requestedKlineIntervals.push(interval);
-    // Generate `limit` hourly/candle entries with valid ascending timestamps for 2h/3h aggregation
+    // Generate `limit` candles ending near `this.price` with valid ascending timestamps
     const stepMs = interval === '15m' ? 900000 : (interval === '60m' ? 3600000 : 14400000);
     const count = Math.max(60, limit);
     const startTs = Date.now() - count * stepMs;
+    const factor = this.rsiDirection === 'down' ? 0.996 : 1.004;
     const klines = [];
-    let p = 65000;
+    let p = this.price / Math.pow(factor, count - 1);
     for (let i = 0; i < count; i++) {
-      p = this.rsiDirection === 'down' ? p * 0.996 : p * 1.004;
       klines.push([startTs + i * stepMs, p, p, p, p]);
+      p = p * factor;
     }
     return klines;
   }
@@ -408,8 +409,9 @@ async function runTests() {
   await engine.tick();
   assert.strictEqual(card4.openPositions.length, 0, 'All positions should be sold');
 
-  // Market moves to 60000 then dips 0.5% -> empty list allows buying at 59700!
+  // Market moves to 60000 (fresh candle regime) then dips 0.5% -> empty list allows buying at 59700!
   client.price = 60000;
+  engine.rsiCache.clear();
   await engine.tick();
   client.price = 59700;
   await engine.tick();
@@ -426,6 +428,7 @@ async function runTests() {
   card4.localLowPrice = 38800;
 
   client.price = 39500; // Sells p3 & p4, leaving [39700, 39300] (lowest open = 39300)
+  engine.rsiCache.clear();
   await engine.tick();
   assert.strictEqual(card4.openPositions.length, 2);
   assert(Math.abs(card4.nextBuyTriggerPrice - 39300 * 0.995) < 0.01, 'Next Buy must be capped at 0.5% below lowest remaining open 39300');
@@ -488,8 +491,10 @@ async function runTests() {
   const syms35 = Array.from({ length: 35 }, (_, i) => `COIN${i + 1}USDT`);
   let depthCallsInTick = 0;
   let klineCallsInTick = 0;
+  let klineSymbolsRequested = [];
   let tickerCallsInTick = 0;
   let simulateWaf = false;
+  let coin1PriceOverride = null;
 
   const rateClient = {
     hasCredentials: () => true,
@@ -497,15 +502,22 @@ async function runTests() {
     async getAllTickerPrices() {
       tickerCallsInTick++;
       if (simulateWaf) throw new Error('MEXC Public API Error: MEXC WAF Rate Limit / Access Denied');
-      return syms35.map((sym, idx) => ({ symbol: sym, price: String(100 + idx) }));
+      return syms35.map((sym, idx) => ({
+        symbol: sym,
+        price: String(idx === 0 && coin1PriceOverride !== null ? coin1PriceOverride : 100 + idx)
+      }));
     },
     async getDepth() {
       depthCallsInTick++;
       return { bids: [['100', '6']], asks: [['100', '4']] };
     },
-    async getKlines() {
+    async getKlines(symbol) {
       klineCallsInTick++;
-      return Array.from({ length: 30 }, (_, i) => [Date.now() - (30 - i) * 3600000, 100, 100, 100, 100]);
+      klineSymbolsRequested.push(symbol);
+      return Array.from({ length: 30 }, (_, i) => {
+        const c = i % 2 === 0 ? 102 : 99;
+        return [Date.now() - (30 - i) * 3600000, c, c, c, c];
+      });
     }
   };
 
@@ -546,6 +558,15 @@ async function runTests() {
   assert.strictEqual(deltaEmittedCount, 35, 'All 35 cards must receive live price updates in cards_tick');
   assert(depthCallsInTick <= 4, `Depth calls per tick must be capped <= 4 (got ${depthCallsInTick})`);
   assert(klineCallsInTick <= 3, `Kline calls per tick must be capped <= 3 (got ${klineCallsInTick})`);
+
+  // Verify live RSI recalculates in-memory on price movement with 0 extra kline API calls for COIN1USDT
+  const rsiCard = eng35.cards[0];
+  const prevRsi = rsiCard.currentRsi4h;
+  klineSymbolsRequested = [];
+  coin1PriceOverride = 140;
+  await eng35.tick();
+  assert(rsiCard.currentRsi4h > prevRsi, `Live RSI should rise when price jumps 100->140 (was ${prevRsi}, got ${rsiCard.currentRsi4h})`);
+  assert(!klineSymbolsRequested.includes('COIN1USDT'), 'COIN1USDT should NOT re-fetch klines during cache TTL');
 
   // Simulate WAF error -> cooldown engages and blocks next tick from hammering MEXC
   simulateWaf = true;
