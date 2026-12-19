@@ -4,7 +4,7 @@ const axios = require('axios');
 
 const keepAliveAgent = new https.Agent({
   keepAlive: true,
-  maxSockets: 24,
+  maxSockets: 6,
   keepAliveMsecs: 30000
 });
 
@@ -57,8 +57,9 @@ class MexcClient {
     const url = `${this.baseUrl}${endpoint}`;
     const headers = {
       'Content-Type': 'application/json',
-      'User-Agent': 'MexcDipGridBot/2.0',
-      'Accept': 'application/json'
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'en-US,en;q=0.9'
     };
 
     const queryParams = { ...params };

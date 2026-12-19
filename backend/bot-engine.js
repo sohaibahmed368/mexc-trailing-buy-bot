@@ -37,6 +37,11 @@ class MexcDipGridEngine {
     this.lastTickDurationMs = 0;
     this.processingCards = new Set();
     this.rsiCache = new Map(); // symbol:tf -> { rsi, fetchedAt }
+    this.obiCache = new Map(); // symbol -> { obiPct, bidUsd, askUsd, fetchedAt }
+    this.posCheckCache = new Map(); // posId -> lastCheckedMs
+    this.depthCursor = 0;
+    this.wafCooldownUntil = 0;
+    this.wafConsecutiveHits = 0;
     this.logsSaveTimer = null;
     this.cardsSaveTimer = null;
 
@@ -157,16 +162,29 @@ class MexcDipGridEngine {
     this.io.emit('cards_tick', deltas);
   }
 
-  async _runWithConcurrency(items, concurrency, workerFn) {
+  async _runWithConcurrency(items, concurrency, workerFn, delayMs = 0) {
     if (!Array.isArray(items) || items.length === 0) return;
     let idx = 0;
     const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
       while (idx < items.length) {
         const current = items[idx++];
         await workerFn(current);
+        if (delayMs > 0 && idx < items.length) {
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
       }
     });
     await Promise.all(workers);
+  }
+
+  _triggerWafCooldown(sourceMsg) {
+    this.wafConsecutiveHits = Math.min(4, (this.wafConsecutiveHits || 0) + 1);
+    const waitSec = this.wafConsecutiveHits === 1 ? 30 : (this.wafConsecutiveHits === 2 ? 60 : 90);
+    const alreadyCooling = Date.now() < this.wafCooldownUntil;
+    this.wafCooldownUntil = Date.now() + waitSec * 1000;
+    if (!alreadyCooling) {
+      this.log(`⏸️ [WAF COOLDOWN ${waitSec}s] ${sourceMsg} — pausing MEXC requests for ${waitSec}s so IP recovers cleanly.`, 'warning');
+    }
   }
 
   getCards() {
@@ -452,20 +470,66 @@ class MexcDipGridEngine {
     const activeCards = this.cards.filter((c) => c.active);
     if (activeCards.length === 0) return;
 
+    if (Date.now() < this.wafCooldownUntil) {
+      return;
+    }
+
     this.isTickRunning = true;
     const tickStartedAt = Date.now();
     try {
+      const priceMap = new Map();
+      try {
+        const allPrices = await this.mexcClient.getAllTickerPrices();
+        if (Array.isArray(allPrices)) {
+          allPrices.forEach((p) => {
+            if (p && p.symbol && p.price) {
+              priceMap.set(p.symbol, parseFloat(p.price));
+            }
+          });
+        }
+        this.wafConsecutiveHits = 0;
+      } catch (err) {
+        const msg = err.message || '';
+        if (msg.includes('Access Denied') || msg.includes('WAF') || msg.includes('403') || msg.includes('429')) {
+          this._triggerWafCooldown(msg);
+        } else {
+          this.log(`Failed fetching ticker prices: ${msg}`, 'warning');
+        }
+        return;
+      }
+
+      const now = Date.now();
       const uniqueSymbols = Array.from(new Set(activeCards.map((c) => c.symbol)));
       const depthCache = new Map();
       const kline60mCache = new Map();
-      const priceMap = new Map();
 
-      // Identify which (symbol, tf) RSI entries need refreshing (15s TTL)
-      const now = Date.now();
+      // Identify priority symbols (near buy trigger or never fetched) + round-robin depth batch (max 8 per tick)
+      const prioritySymbols = [];
+      for (const card of activeCards) {
+        const lp = priceMap.get(card.symbol);
+        if (!Number.isFinite(lp) || lp <= 0) continue;
+        const trig = this._computeNextBuyTrigger(card);
+        if (lp <= trig * 1.01 || !this.obiCache.has(card.symbol)) {
+          if (!prioritySymbols.includes(card.symbol)) prioritySymbols.push(card.symbol);
+        }
+      }
+
+      let depthSymbols = [];
+      if (uniqueSymbols.length <= 8) {
+        depthSymbols = uniqueSymbols;
+      } else {
+        const selected = new Set(prioritySymbols.slice(0, 6));
+        for (let step = 0; step < uniqueSymbols.length && selected.size < 8; step++) {
+          const sym = uniqueSymbols[(this.depthCursor + step) % uniqueSymbols.length];
+          selected.add(sym);
+        }
+        this.depthCursor = (this.depthCursor + 6) % uniqueSymbols.length;
+        depthSymbols = Array.from(selected);
+      }
+
+      // Identify expired RSI entries (45s TTL for >=1h, 25s for 15m; capped at 5 refreshes/tick when many symbols)
       const expiredRsiTasks = [];
       const seenRsiKeys = new Set();
-      const symbolsNeeding60m = new Set();
-
       for (const card of activeCards) {
         const tf = normalizeRsiTimeframe(card.rsiTimeframe) || '4h';
         card.rsiTimeframe = tf;
@@ -473,71 +537,92 @@ class MexcDipGridEngine {
         if (seenRsiKeys.has(key)) continue;
         seenRsiKeys.add(key);
 
+        const ttlMs = tf === '15m' ? 25000 : 45000;
         const cached = this.rsiCache.get(key);
-        if (!cached || now - cached.fetchedAt >= 15000) {
-          expiredRsiTasks.push({ symbol: card.symbol, tf, key });
-          if (tf === '1h' || tf === '2h' || tf === '3h') {
-            symbolsNeeding60m.add(card.symbol);
-          }
+        if (!cached || now - cached.fetchedAt >= ttlMs) {
+          const lp = priceMap.get(card.symbol);
+          const nearBuy = Number.isFinite(lp) && lp <= this._computeNextBuyTrigger(card) * 1.015;
+          expiredRsiTasks.push({ symbol: card.symbol, tf, key, priority: (!cached || nearBuy) ? 0 : 1 });
         }
       }
+      expiredRsiTasks.sort((a, b) => a.priority - b.priority);
+      const rsiBatch = uniqueSymbols.length <= 8 ? expiredRsiTasks : expiredRsiTasks.slice(0, 5);
 
-      // Fetch ticker prices, 100-depth order books, and expired 60m/kline series in parallel
-      const tickerPromise = this.mexcClient.getAllTickerPrices()
-        .then((allPrices) => {
-          if (Array.isArray(allPrices)) {
-            allPrices.forEach((p) => {
-              if (p && p.symbol && p.price) {
-                priceMap.set(p.symbol, parseFloat(p.price));
-              }
-            });
-          }
-          return true;
-        })
-        .catch((err) => {
-          this.log(`Failed fetching ticker prices: ${err.message}`, 'warning');
-          return false;
-        });
+      const symbolsNeeding60m = Array.from(new Set(
+        rsiBatch.filter((t) => t.tf === '1h' || t.tf === '2h' || t.tf === '3h').map((t) => t.symbol)
+      ));
 
-      const depthPromise = this._runWithConcurrency(uniqueSymbols, 8, async (sym) => {
+      // Polite paced fetching (concurrency 2, 60ms spacing) to prevent MEXC Akamai WAF blocks
+      await this._runWithConcurrency(depthSymbols, 2, async (sym) => {
+        if (Date.now() < this.wafCooldownUntil) return;
         try {
           const depth = await this.mexcClient.getDepth(sym, 100);
           depthCache.set(sym, depth);
-        } catch (_) {}
-      });
+          const obiData = calculateOrderBookIndex(depth);
+          this.obiCache.set(sym, { ...obiData, fetchedAt: Date.now() });
+        } catch (err) {
+          const msg = err.message || '';
+          if (msg.includes('Access Denied') || msg.includes('WAF') || msg.includes('403') || msg.includes('429')) {
+            this._triggerWafCooldown(msg);
+          }
+        }
+      }, 60);
 
-      const k60Promise = this._runWithConcurrency(Array.from(symbolsNeeding60m), 6, async (sym) => {
-        try {
-          const needs360 = expiredRsiTasks.some((t) => t.symbol === sym && t.tf === '3h');
-          const needs240 = expiredRsiTasks.some((t) => t.symbol === sym && t.tf === '2h');
-          const limit = needs360 ? 360 : (needs240 ? 240 : 100);
-          const k60 = await this.mexcClient.getKlines(sym, '60m', limit);
-          kline60mCache.set(sym, k60);
-        } catch (_) {}
-      });
+      if (symbolsNeeding60m.length > 0 && Date.now() >= this.wafCooldownUntil) {
+        await this._runWithConcurrency(symbolsNeeding60m, 2, async (sym) => {
+          if (Date.now() < this.wafCooldownUntil) return;
+          try {
+            const needs360 = rsiBatch.some((t) => t.symbol === sym && t.tf === '3h');
+            const needs240 = rsiBatch.some((t) => t.symbol === sym && t.tf === '2h');
+            const limit = needs360 ? 360 : (needs240 ? 240 : 100);
+            const k60 = await this.mexcClient.getKlines(sym, '60m', limit);
+            kline60mCache.set(sym, k60);
+          } catch (err) {
+            const msg = err.message || '';
+            if (msg.includes('Access Denied') || msg.includes('WAF') || msg.includes('403') || msg.includes('429')) {
+              this._triggerWafCooldown(msg);
+            }
+          }
+        }, 60);
+      }
 
-      const [tickerOk] = await Promise.all([tickerPromise, depthPromise, k60Promise]);
-      if (!tickerOk) return;
+      if (rsiBatch.length > 0 && Date.now() >= this.wafCooldownUntil) {
+        await this._runWithConcurrency(rsiBatch, 2, async ({ symbol, tf, key }) => {
+          if (Date.now() < this.wafCooldownUntil) return;
+          try {
+            const klines = await this._fetchKlinesForTimeframe(symbol, tf, kline60mCache);
+            const rsi = calculateRsi(klines, 14);
+            this.rsiCache.set(key, { rsi, fetchedAt: Date.now() });
+          } catch (err) {
+            const msg = err.message || '';
+            if (msg.includes('Access Denied') || msg.includes('WAF') || msg.includes('403') || msg.includes('429')) {
+              this._triggerWafCooldown(msg);
+            }
+          }
+        }, 60);
+      }
 
-      // Compute / fetch remaining expired RSI timeframes in parallel
-      await this._runWithConcurrency(expiredRsiTasks, 6, async ({ symbol, tf, key }) => {
-        try {
-          const klines = await this._fetchKlinesForTimeframe(symbol, tf, kline60mCache);
-          const rsi = calculateRsi(klines, 14);
-          this.rsiCache.set(key, { rsi, fetchedAt: Date.now() });
-        } catch (_) {}
-      });
-
-      // Check open Sell Limits across all cards with open positions in parallel
+      // Check open Sell Limits (only when near TP or every 15s to save API calls)
       let structuralChanged = false;
       let tickChanged = false;
-      const cardsWithOpen = activeCards.filter((c) => Array.isArray(c.openPositions) && c.openPositions.length > 0);
-      await this._runWithConcurrency(cardsWithOpen, 6, async (card) => {
+      const cardsWithOpen = activeCards.filter((c) => {
+        if (!Array.isArray(c.openPositions) || c.openPositions.length === 0) return false;
+        const lp = priceMap.get(c.symbol);
+        if (c.dryRun) return true;
+        return c.openPositions.some((p) =>
+          p.status === 'SELL_RETRY_PENDING' ||
+          (Number.isFinite(lp) && lp >= p.sellLimitPrice * 0.995) ||
+          (now - (this.posCheckCache.get(p.id) || 0) >= 15000)
+        );
+      });
+      await this._runWithConcurrency(cardsWithOpen, 2, async (card) => {
+        if (Date.now() < this.wafCooldownUntil) return;
         const livePrice = priceMap.get(card.symbol);
         if (!Number.isFinite(livePrice) || livePrice <= 0) return;
+        card.openPositions.forEach((p) => this.posCheckCache.set(p.id, now));
         const sellChanged = await this._checkOpenSellLimits(card, livePrice);
         if (sellChanged) structuralChanged = true;
-      });
+      }, 60);
 
       for (const card of activeCards) {
         const livePrice = priceMap.get(card.symbol);
@@ -574,11 +659,12 @@ class MexcDipGridEngine {
           structuralChanged = true;
         }
 
-        // Read pre-fetched OBI and selected-timeframe RSI
+        // Read cached/refreshed OBI and selected-timeframe RSI
         const rsiTf = card.rsiTimeframe || '4h';
+        const cachedObi = this.obiCache.get(card.symbol);
         const obiData = depthCache.has(card.symbol)
           ? calculateOrderBookIndex(depthCache.get(card.symbol))
-          : { obiPct: card.currentObiPct || 50.0, bidUsd: card.bidUsd || 0, askUsd: card.askUsd || 0 };
+          : (cachedObi || { obiPct: card.currentObiPct || 50.0, bidUsd: card.bidUsd || 0, askUsd: card.askUsd || 0 });
         const cachedRsi = this.rsiCache.get(`${card.symbol}:${rsiTf}`);
         const rsiVal = cachedRsi ? cachedRsi.rsi : (card.currentRsi4h || 50.0);
 
@@ -694,8 +780,12 @@ class MexcDipGridEngine {
           continue;
         }
       } catch (err) {
-        // Keep tracking on transient network errors
-        this.log(`Error checking Sell Limit #${pos.sellOrderId}: ${err.message}`, 'warning', card.symbol);
+        const msg = err.message || '';
+        if (msg.includes('Access Denied') || msg.includes('WAF') || msg.includes('403') || msg.includes('429')) {
+          this._triggerWafCooldown(msg);
+        } else {
+          this.log(`Error checking Sell Limit #${pos.sellOrderId}: ${msg}`, 'warning', card.symbol);
+        }
       }
 
       remainingPositions.push(pos);

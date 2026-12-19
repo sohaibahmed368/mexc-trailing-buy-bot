@@ -484,6 +484,83 @@ async function runTests() {
   assert(!client.requestedKlineIntervals.includes('2h'), '2h must aggregate from 60m');
   assert(!client.requestedKlineIntervals.includes('3h'), '3h must aggregate from 60m');
 
+  // 7. 35-card round-robin rate cap & WAF cooldown circuit breaker tests
+  const syms35 = Array.from({ length: 35 }, (_, i) => `COIN${i + 1}USDT`);
+  let depthCallsInTick = 0;
+  let klineCallsInTick = 0;
+  let tickerCallsInTick = 0;
+  let simulateWaf = false;
+
+  const rateClient = {
+    hasCredentials: () => true,
+    normalizeSymbol: (s) => String(s).toUpperCase().trim(),
+    async getAllTickerPrices() {
+      tickerCallsInTick++;
+      if (simulateWaf) throw new Error('MEXC Public API Error: MEXC WAF Rate Limit / Access Denied');
+      return syms35.map((sym, idx) => ({ symbol: sym, price: String(100 + idx) }));
+    },
+    async getDepth() {
+      depthCallsInTick++;
+      return { bids: [['100', '6']], asks: [['100', '4']] };
+    },
+    async getKlines() {
+      klineCallsInTick++;
+      return Array.from({ length: 30 }, (_, i) => [Date.now() - (30 - i) * 3600000, 100, 100, 100, 100]);
+    }
+  };
+
+  let deltaEmittedCount = 0;
+  const rateIo = { emit: (ev, data) => { if (ev === 'cards_tick') deltaEmittedCount = data.length; } };
+  const tmpDir35 = fs.mkdtempSync(path.join(os.tmpdir(), 'mexc-bot-35-'));
+  const eng35 = new MexcDipGridEngine(rateClient, rateIo, tmpDir35);
+  eng35.cards = syms35.map((sym, idx) => ({
+    id: `c35_${idx}`,
+    symbol: sym,
+    investmentUsdt: 10,
+    priceDecreasePct: 0.5,
+    upTrailPct: 1.0,
+    targetObiPct: 60,
+    targetRsi4h: 40,
+    rsiTimeframe: '4h',
+    takeProfitPct: 0.6,
+    dryRun: true,
+    active: true,
+    startPrice: 100 + idx,
+    referencePrice: 100 + idx,
+    localLowPrice: 100 + idx,
+    nextBuyTriggerPrice: (100 + idx) * 0.995,
+    currentPrice: 100 + idx,
+    currentObiPct: 50,
+    bidUsd: 0,
+    askUsd: 0,
+    currentRsi4h: 50,
+    lastCheck: { priceDropMet: false, obiMet: false, rsiMet: false, checkedAt: '' },
+    openPositions: [],
+    completedTrades: [],
+    totalTradesCompleted: 0,
+    totalProfitUsdt: 0,
+    lastError: null
+  }));
+
+  await eng35.tick();
+  assert.strictEqual(deltaEmittedCount, 35, 'All 35 cards must receive live price updates in cards_tick');
+  assert(depthCallsInTick <= 8, `Depth calls per tick must be capped <= 8 (got ${depthCallsInTick})`);
+  assert(klineCallsInTick <= 5, `Kline calls per tick must be capped <= 5 (got ${klineCallsInTick})`);
+
+  // Simulate WAF error -> cooldown engages and blocks next tick from hammering MEXC
+  simulateWaf = true;
+  tickerCallsInTick = 0;
+  await eng35.tick();
+  assert.strictEqual(tickerCallsInTick, 1);
+  assert(eng35.wafCooldownUntil > Date.now(), 'WAF cooldown timer must activate');
+
+  tickerCallsInTick = 0;
+  await eng35.tick();
+  assert.strictEqual(tickerCallsInTick, 0, 'Must skip MEXC requests during active WAF cooldown');
+
+  eng35.stop();
+  fs.rmSync(tmpDir35, { recursive: true, force: true });
+
   // Stop timers & cleanup temp test dir
   engine.stop();
   fs.rmSync(tmpDir, { recursive: true, force: true });
