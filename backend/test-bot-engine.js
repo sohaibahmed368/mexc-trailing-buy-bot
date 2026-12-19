@@ -2,7 +2,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { calculateOrderBookIndex, calculateRsi } = require('./indicators');
+const { calculateOrderBookIndex, calculateRsi, aggregateKlinesToHours } = require('./indicators');
 const MexcDipGridEngine = require('./bot-engine');
 
 class MockMexcClient {
@@ -15,6 +15,7 @@ class MockMexcClient {
     this.placedOrders = [];
     this.orderStatuses = new Map();
     this.baseFreeBalance = 0;
+    this.requestedKlineIntervals = [];
   }
 
   hasCredentials() {
@@ -40,13 +41,17 @@ class MockMexcClient {
     };
   }
 
-  async getKlines() {
-    // Generate 30 4h candles driving RSI either low (<=35) or high (>=65)
+  async getKlines(symbol, interval = '4h', limit = 100) {
+    this.requestedKlineIntervals.push(interval);
+    // Generate `limit` hourly/candle entries with valid ascending timestamps for 2h/3h aggregation
+    const stepMs = interval === '15m' ? 900000 : (interval === '60m' ? 3600000 : 14400000);
+    const count = Math.max(60, limit);
+    const startTs = Date.now() - count * stepMs;
     const klines = [];
     let p = 65000;
-    for (let i = 0; i < 30; i++) {
-      p = this.rsiDirection === 'down' ? p * 0.992 : p * 1.008;
-      klines.push([0, p, p, p, p]);
+    for (let i = 0; i < count; i++) {
+      p = this.rsiDirection === 'down' ? p * 0.996 : p * 1.004;
+      klines.push([startTs + i * stepMs, p, p, p, p]);
     }
     return klines;
   }
@@ -328,13 +333,14 @@ async function runTests() {
   assert.strictEqual(card3.openPositions.length, 1, 'Should buy at 46595 inside hold band');
 
   // Next, test step-down when breaking below 46411.78 -> 46410 with OBI FALSE -> steps to 46411.78 -> 46200 buys!
+  card3.openPositions = [];
   card3.referencePrice = 46645 / 0.995;
   card3.nextBuyTriggerPrice = 46645;
   client.price = 46410;
   client.obiBidUsd = 40000;
   client.obiAskUsd = 60000;
   await engine.tick();
-  assert.strictEqual(card3.openPositions.length, 1);
+  assert.strictEqual(card3.openPositions.length, 0);
   assert(Math.abs(card3.nextBuyTriggerPrice - 46411.775) < 0.01, 'Next Buy should shift to 46645 - 0.5% = 46411.78');
 
   // Now BTC is at 46200 (inside [46179.72 .. 46411.78]) and OBI turns TRUE -> BUYS #2 at 46200!
@@ -342,7 +348,7 @@ async function runTests() {
   client.obiBidUsd = 65000;
   client.obiAskUsd = 35000;
   await engine.tick();
-  assert.strictEqual(card3.openPositions.length, 2, 'Should buy at 46200 inside stepped-down band');
+  assert.strictEqual(card3.openPositions.length, 1, 'Should buy at 46200 inside stepped-down band');
 
   // Even with open Sell Limits, drop to 45000 (OBI FALSE) then +1% bounce to 45450 -> moves Next Buy UP to 45222.75!
   client.price = 45000;
@@ -355,6 +361,128 @@ async function runTests() {
   await engine.tick();
   assert.strictEqual(card3.referencePrice, 45450);
   assert(Math.abs(card3.nextBuyTriggerPrice - 45222.75) < 0.01, 'Upward trail must raise Next Buy after +1% bounce from 45000');
+
+  // 5. Lowest-open-buy spacing guard (39700 -> bounce block, empty-list 60k allow, partial-sell 39300 lowest lock)
+  client.price = 40000;
+  client.obiBidUsd = 65000;
+  client.obiAskUsd = 35000;
+  client.rsiDirection = 'down';
+  engine.rsiCache.clear();
+
+  const card4 = await engine.createCard({
+    symbol: 'BTCUSDT',
+    investmentUsdt: 10,
+    priceDecreasePct: 0.5,
+    upTrailPct: 1.0,
+    targetObiPct: 60,
+    targetRsi4h: 40,
+    takeProfitPct: 1.0, // 39700 sells at 40097
+    dryRun: true
+  });
+
+  // Buy #1 at 39700
+  client.price = 39700;
+  await engine.tick();
+  assert.strictEqual(card4.openPositions.length, 1);
+
+  // Drop to 39300 with OBI FALSE -> localLowPrice = 39300, then bounce to 39800 (39700 still open!)
+  client.price = 39300;
+  client.obiBidUsd = 40000;
+  client.obiAskUsd = 60000;
+  await engine.tick();
+
+  client.price = 39800; // +1% above 39300, but 39700 is still open (TP 40097)
+  client.obiBidUsd = 65000;
+  client.obiAskUsd = 35000;
+  await engine.tick();
+  // Next Buy must be capped at 39700 * 0.995 = 39501.50 (not 39800 * 0.995 = 39601)
+  assert(Math.abs(card4.nextBuyTriggerPrice - 39501.5) < 0.01, 'Next Buy must stay capped at 0.5% below open 39700');
+
+  // Dip to 39600 (< 0.5% from open 39700) -> MUST NOT BUY!
+  client.price = 39600;
+  await engine.tick();
+  assert.strictEqual(card4.openPositions.length, 1, 'Must block buy within 0.5% of open 39700');
+
+  // Now simulate market rallying above 40097 -> openPositions becomes EMPTY!
+  client.price = 40200;
+  await engine.tick();
+  assert.strictEqual(card4.openPositions.length, 0, 'All positions should be sold');
+
+  // Market moves to 60000 then dips 0.5% -> empty list allows buying at 59700!
+  client.price = 60000;
+  await engine.tick();
+  client.price = 59700;
+  await engine.tick();
+  assert.strictEqual(card4.openPositions.length, 1, 'Empty openPositions list allows normal buy at 59700');
+
+  // Partial-sell scenario: openPositions = [39700, 39300, 39000, 38800], rally to 39500 sells 39000 & 38800
+  card4.openPositions = [
+    { id: 'p1', buyOrderId: 'b1', sellOrderId: 's1', buyPrice: 39700, sellLimitPrice: 40097, quantity: 0.001, investedUsdt: 10, expectedProfitUsdt: 0.1, status: 'SELL_LIMIT_PLACED', boughtAt: '' },
+    { id: 'p2', buyOrderId: 'b2', sellOrderId: 's2', buyPrice: 39300, sellLimitPrice: 39693, quantity: 0.001, investedUsdt: 10, expectedProfitUsdt: 0.1, status: 'SELL_LIMIT_PLACED', boughtAt: '' },
+    { id: 'p3', buyOrderId: 'b3', sellOrderId: 's3', buyPrice: 39000, sellLimitPrice: 39390, quantity: 0.001, investedUsdt: 10, expectedProfitUsdt: 0.1, status: 'SELL_LIMIT_PLACED', boughtAt: '' },
+    { id: 'p4', buyOrderId: 'b4', sellOrderId: 's4', buyPrice: 38800, sellLimitPrice: 39188, quantity: 0.001, investedUsdt: 10, expectedProfitUsdt: 0.1, status: 'SELL_LIMIT_PLACED', boughtAt: '' }
+  ];
+  card4.referencePrice = 38800;
+  card4.localLowPrice = 38800;
+
+  client.price = 39500; // Sells p3 & p4, leaving [39700, 39300] (lowest open = 39300)
+  await engine.tick();
+  assert.strictEqual(card4.openPositions.length, 2);
+  assert(Math.abs(card4.nextBuyTriggerPrice - 39300 * 0.995) < 0.01, 'Next Buy must be capped at 0.5% below lowest remaining open 39300');
+
+  // Drop to 39200 (< 0.5% below 39300) -> BLOCKED!
+  client.price = 39200;
+  await engine.tick();
+  assert.strictEqual(card4.openPositions.length, 2, 'Must block buy at 39200 (< 0.5% below lowest open 39300)');
+
+  // Drop to 39103 (<= 39300 * 0.995 = 39103.5) -> ALLOWED!
+  client.price = 39103;
+  await engine.tick();
+  assert.strictEqual(card4.openPositions.length, 3, 'Should buy at 39103 (>= 0.5% below lowest open 39300)');
+
+  // 6. Multi-timeframe RSI tests (15m, 1h->60m, 2h/3h merged from 60m, 4h)
+  const baseTs = Date.UTC(2026, 0, 1, 0, 0, 0);
+  const sample60m = [
+    [baseTs + 0 * 3600000, 100, 105, 99, 102],
+    [baseTs + 1 * 3600000, 102, 108, 101, 107],
+    [baseTs + 2 * 3600000, 107, 110, 104, 105],
+    [baseTs + 3 * 3600000, 105, 112, 104, 111],
+    [baseTs + 4 * 3600000, 111, 115, 109, 114],
+    [baseTs + 5 * 3600000, 114, 118, 113, 116]
+  ];
+  const merged2h = aggregateKlinesToHours(sample60m, 2);
+  assert.strictEqual(merged2h.length, 3, '6 hourly candles should merge into 3 x 2h candles');
+  assert.strictEqual(merged2h[0][4], 107);
+  assert.strictEqual(merged2h[1][4], 111);
+  assert.strictEqual(merged2h[2][4], 116);
+
+  const merged3h = aggregateKlinesToHours(sample60m, 3);
+  assert.strictEqual(merged3h.length, 2, '6 hourly candles should merge into 2 x 3h candles');
+  assert.strictEqual(merged3h[0][4], 105);
+  assert.strictEqual(merged3h[1][4], 116);
+
+  client.requestedKlineIntervals = [];
+  engine.rsiCache.clear();
+  for (const tf of ['15m', '1h', '2h', '3h', '4h']) {
+    const tfCard = await engine.createCard({
+      symbol: 'BTCUSDT',
+      investmentUsdt: 10,
+      priceDecreasePct: 0.5,
+      targetObiPct: 60,
+      targetRsi4h: 45,
+      rsiTimeframe: tf,
+      takeProfitPct: 0.6,
+      dryRun: true
+    });
+    assert.strictEqual(tfCard.rsiTimeframe, tf);
+    assert(tfCard.currentRsi4h < 45, `${tf} RSI should compute low RSI in downtrend`);
+  }
+  assert(client.requestedKlineIntervals.includes('15m'));
+  assert(client.requestedKlineIntervals.includes('60m'));
+  assert(client.requestedKlineIntervals.includes('4h'));
+  assert(!client.requestedKlineIntervals.includes('1h'), 'MEXC requires 60m instead of 1h');
+  assert(!client.requestedKlineIntervals.includes('2h'), '2h must aggregate from 60m');
+  assert(!client.requestedKlineIntervals.includes('3h'), '3h must aggregate from 60m');
 
   // Cleanup temp test dir
   fs.rmSync(tmpDir, { recursive: true, force: true });

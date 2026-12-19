@@ -1,3 +1,5 @@
+export type RsiTimeframe = '15m' | '1h' | '2h' | '3h' | '4h';
+
 export interface BotConfig {
   hasCredentials: boolean;
   apiKey: string;
@@ -51,6 +53,7 @@ export interface BotCard {
   upTrailPct?: number;
   targetObiPct: number;
   targetRsi4h: number;
+  rsiTimeframe?: RsiTimeframe;
   takeProfitPct: number;
   dryRun: boolean;
   active: boolean;

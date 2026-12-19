@@ -1,8 +1,51 @@
 /**
  * Market Indicators Calculator for MEXC Spot.
  * - Order Book Index (OB Index %): Bid dollar liquidity share across live order book depth.
- * - 4h RSI: Wilder's 14-period Relative Strength Index on 4-hour candlestick closes.
+ * - Multi-Timeframe RSI (15m, 1h, 2h, 3h, 4h): Wilder's 14-period RSI with 60m aggregation for 2h/3h.
  */
+
+const RSI_TIMEFRAMES = ['15m', '1h', '2h', '3h', '4h'];
+
+function normalizeRsiTimeframe(tf) {
+  if (!tf) return '4h';
+  const raw = String(tf).trim().toLowerCase();
+  if (raw === '60m') return '1h';
+  if (RSI_TIMEFRAMES.includes(raw)) return raw;
+  return null;
+}
+
+function aggregateKlinesToHours(klines60m, bucketHours) {
+  if (!Array.isArray(klines60m) || klines60m.length === 0) return [];
+  const bucketMs = bucketHours * 3600 * 1000;
+  const buckets = new Map();
+
+  for (const k of klines60m) {
+    if (!Array.isArray(k) || k.length < 5) continue;
+    const openMs = Number(k[0]);
+    const open = parseFloat(k[1]);
+    const high = parseFloat(k[2]);
+    const low = parseFloat(k[3]);
+    const close = parseFloat(k[4]);
+    if (!Number.isFinite(openMs) || !Number.isFinite(close) || close <= 0) continue;
+
+    const key = Math.floor(openMs / bucketMs) * bucketMs;
+    const existing = buckets.get(key);
+    if (!existing) {
+      buckets.set(key, { t: key, lastOpenMs: openMs, open, high, low, close });
+    } else {
+      if (high > existing.high) existing.high = high;
+      if (low < existing.low) existing.low = low;
+      if (openMs >= existing.lastOpenMs) {
+        existing.lastOpenMs = openMs;
+        existing.close = close;
+      }
+    }
+  }
+
+  return Array.from(buckets.values())
+    .sort((a, b) => a.t - b.t)
+    .map((b) => [b.t, b.open, b.high, b.low, b.close]);
+}
 
 function calculateOrderBookIndex(depthData) {
   if (!depthData || !Array.isArray(depthData.bids) || !Array.isArray(depthData.asks)) {
@@ -90,6 +133,9 @@ function calculateRsi(klines, period = 14) {
 }
 
 module.exports = {
+  RSI_TIMEFRAMES,
+  normalizeRsiTimeframe,
+  aggregateKlinesToHours,
   calculateOrderBookIndex,
   calculateRsi
 };

@@ -89,7 +89,7 @@ export default function TradeCardItem({ card, onToggle, onDelete }: TradeCardIte
         </div>
 
         <div className={`gate-pill ${card.lastCheck?.rsiMet ? 'ok' : 'wait'}`}>
-          <div style={{ color: 'var(--text-secondary)' }}>4h RSI</div>
+          <div style={{ color: 'var(--text-secondary)' }}>{card.rsiTimeframe || '4h'} RSI</div>
           <strong className="mono" style={{ color: card.lastCheck?.rsiMet ? '#34d399' : '#fbbf24' }}>
             {card.currentRsi4h.toFixed(1)} / ≤{card.targetRsi4h}
           </strong>
@@ -109,8 +109,11 @@ export default function TradeCardItem({ card, onToggle, onDelete }: TradeCardIte
       {/* Active Open Sell Limits */}
       {card.openPositions.length > 0 && (
         <div className="positions-list">
-          <div style={{ fontSize: '0.74rem', fontWeight: 700, color: '#34d399' }}>
-            Active Sell Limits Placed ({card.openPositions.length})
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.74rem', fontWeight: 700, color: '#34d399' }}>
+            <span>Active Sell Limits Placed ({card.openPositions.length})</span>
+            <span className="mono" style={{ color: '#94a3b8', fontWeight: 600 }}>
+              Lowest Open: ${fmtPrice(Math.min(...card.openPositions.map((p) => p.buyPrice)))}
+            </span>
           </div>
           {card.openPositions.map((pos) => (
             <div className="pos-item" key={pos.id}>

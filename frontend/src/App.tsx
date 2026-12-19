@@ -6,7 +6,7 @@ import CreateCardForm from './components/CreateCardForm';
 import TradeCardItem from './components/TradeCardItem';
 import CompletedTradesTable from './components/CompletedTradesTable';
 import LogsConsole from './components/LogsConsole';
-import type { Balance, BotCard, BotConfig, CompletedTrade, LogEntry } from './types';
+import type { Balance, BotCard, BotConfig, CompletedTrade, LogEntry, RsiTimeframe } from './types';
 
 const BACKEND_URL = import.meta.env.DEV ? 'http://localhost:8100' : window.location.origin;
 
@@ -92,6 +92,7 @@ export default function App() {
     upTrailPct: number;
     targetObiPct: number;
     targetRsi4h: number;
+    rsiTimeframe: RsiTimeframe;
     takeProfitPct: number;
     dryRun: boolean;
   }) => {
@@ -146,7 +147,7 @@ export default function App() {
           <div className="brand-mark">M</div>
           <div className="brand-text">
             <h1>MEXC Dip-Buy & Limit-Sell Bot</h1>
-            <p>Price-Drop Step Guard + Live OB Index + 4h RSI + Instant Limit Sell</p>
+            <p>Price-Drop Step Guard + Live OB Index + 15m–4h RSI + Instant Limit Sell</p>
           </div>
         </div>
 

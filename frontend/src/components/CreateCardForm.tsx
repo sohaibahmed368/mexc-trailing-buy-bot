@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { PlusCircle } from 'lucide-react';
+import type { RsiTimeframe } from '../types';
 
 interface CreateCardFormProps {
   availableSymbols: string[];
@@ -11,12 +12,14 @@ interface CreateCardFormProps {
     upTrailPct: number;
     targetObiPct: number;
     targetRsi4h: number;
+    rsiTimeframe: RsiTimeframe;
     takeProfitPct: number;
     dryRun: boolean;
   }) => Promise<void>;
 }
 
 const QUICK_PAIRS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT', 'XRPUSDT', 'SUIUSDT', 'LINKUSDT', 'HYPEUSDT'];
+const RSI_TIMEFRAMES: RsiTimeframe[] = ['15m', '1h', '2h', '3h', '4h'];
 
 export default function CreateCardForm({ availableSymbols, hasCredentials, onCreate }: CreateCardFormProps) {
   const [symbol, setSymbol] = useState('BTCUSDT');
@@ -25,6 +28,7 @@ export default function CreateCardForm({ availableSymbols, hasCredentials, onCre
   const [upTrailPct, setUpTrailPct] = useState('1.0');
   const [targetObiPct, setTargetObiPct] = useState('60');
   const [targetRsi4h, setTargetRsi4h] = useState('40');
+  const [rsiTimeframe, setRsiTimeframe] = useState<RsiTimeframe>('4h');
   const [takeProfitPct, setTakeProfitPct] = useState('0.6');
   const [dryRun, setDryRun] = useState(false);
 
@@ -51,6 +55,7 @@ export default function CreateCardForm({ availableSymbols, hasCredentials, onCre
         upTrailPct: parseFloat(upTrailPct),
         targetObiPct: parseFloat(targetObiPct),
         targetRsi4h: parseFloat(targetRsi4h),
+        rsiTimeframe,
         takeProfitPct: parseFloat(takeProfitPct),
         dryRun
       });
@@ -151,7 +156,7 @@ export default function CreateCardForm({ availableSymbols, hasCredentials, onCre
             />
           </div>
           <div className="field">
-            <label>4h RSI Max</label>
+            <label>{rsiTimeframe} RSI Max</label>
             <input
               className="input"
               type="number"
@@ -162,6 +167,22 @@ export default function CreateCardForm({ availableSymbols, hasCredentials, onCre
               onChange={(e) => setTargetRsi4h(e.target.value)}
               required
             />
+          </div>
+        </div>
+
+        <div className="field">
+          <label>RSI Candle Timeframe</label>
+          <div className="pill-row">
+            {RSI_TIMEFRAMES.map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                className={`coin-pill ${rsiTimeframe === tf ? 'active' : ''}`}
+                onClick={() => setRsiTimeframe(tf)}
+              >
+                {tf}
+              </button>
+            ))}
           </div>
         </div>
 

@@ -1,6 +1,11 @@
 const fs = require('fs');
 const path = require('path');
-const { calculateOrderBookIndex, calculateRsi } = require('./indicators');
+const {
+  calculateOrderBookIndex,
+  calculateRsi,
+  normalizeRsiTimeframe,
+  aggregateKlinesToHours
+} = require('./indicators');
 
 /**
  * MexcDipGridEngine
@@ -151,7 +156,54 @@ class MexcDipGridEngine {
     }
   }
 
-  async _getSymbolIndicators(symbol, depthCache = null) {
+  _getLowestOpenBuyPrice(card) {
+    if (!Array.isArray(card.openPositions) || card.openPositions.length === 0) {
+      return null;
+    }
+    let minBuy = Infinity;
+    for (const pos of card.openPositions) {
+      const bp = parseFloat(pos.buyPrice);
+      if (Number.isFinite(bp) && bp > 0 && bp < minBuy) {
+        minBuy = bp;
+      }
+    }
+    return minBuy === Infinity ? null : minBuy;
+  }
+
+  _computeNextBuyTrigger(card) {
+    const decFactor = 1 - card.priceDecreasePct / 100;
+    const baseTrigger = card.referencePrice * decFactor;
+    const lowestOpen = this._getLowestOpenBuyPrice(card);
+    if (lowestOpen === null) {
+      return baseTrigger;
+    }
+    return Math.min(baseTrigger, lowestOpen * decFactor);
+  }
+
+  async _fetchKlinesForTimeframe(symbol, tf, kline60mCache = null) {
+    if (tf === '15m') {
+      return await this.mexcClient.getKlines(symbol, '15m', 100);
+    }
+    if (tf === '1h') {
+      if (kline60mCache && kline60mCache.has(symbol)) {
+        return kline60mCache.get(symbol).slice(-100);
+      }
+      return await this.mexcClient.getKlines(symbol, '60m', 100);
+    }
+    if (tf === '2h' || tf === '3h') {
+      const hours = tf === '2h' ? 2 : 3;
+      const needed60m = hours === 3 ? 360 : 240;
+      let k60 = kline60mCache && kline60mCache.get(symbol);
+      if (!k60 || k60.length < needed60m) {
+        k60 = await this.mexcClient.getKlines(symbol, '60m', needed60m);
+        if (kline60mCache) kline60mCache.set(symbol, k60);
+      }
+      return aggregateKlinesToHours(k60, hours);
+    }
+    return await this.mexcClient.getKlines(symbol, '4h', 100);
+  }
+
+  async _getSymbolIndicators(symbol, depthCache = null, rsiTimeframe = '4h', kline60mCache = null) {
     let obiData = { obiPct: 50.0, bidUsd: 0, askUsd: 0, bestBid: 0, bestAsk: 0 };
     try {
       const depth = depthCache && depthCache.has(symbol)
@@ -165,22 +217,24 @@ class MexcDipGridEngine {
       // Keep neutral fallback if transient depth error occurs
     }
 
-    let rsi4h = 50.0;
+    const tf = normalizeRsiTimeframe(rsiTimeframe) || '4h';
+    const cacheKey = `${symbol}:${tf}`;
+    let rsiValue = 50.0;
     const now = Date.now();
-    const cached = this.rsiCache.get(symbol);
+    const cached = this.rsiCache.get(cacheKey);
     if (cached && now - cached.fetchedAt < 15000) {
-      rsi4h = cached.rsi4h;
+      rsiValue = cached.rsi;
     } else {
       try {
-        const klines = await this.mexcClient.getKlines(symbol, '4h', 100);
-        rsi4h = calculateRsi(klines, 14);
-        this.rsiCache.set(symbol, { rsi4h, fetchedAt: now });
+        const klines = await this._fetchKlinesForTimeframe(symbol, tf, kline60mCache);
+        rsiValue = calculateRsi(klines, 14);
+        this.rsiCache.set(cacheKey, { rsi: rsiValue, fetchedAt: now });
       } catch (_) {
-        if (cached) rsi4h = cached.rsi4h;
+        if (cached) rsiValue = cached.rsi;
       }
     }
 
-    return { ...obiData, rsi4h };
+    return { ...obiData, rsi: rsiValue, rsi4h: rsiValue, rsiTimeframe: tf };
   }
 
   async createCard({
@@ -190,17 +244,24 @@ class MexcDipGridEngine {
     upTrailPct = 1.0,
     targetObiPct,
     targetRsi4h,
+    targetRsi,
+    rsiTimeframe = '4h',
     takeProfitPct,
     dryRun = false
   }) {
     const normSymbol = this.mexcClient.normalizeSymbol(symbol);
     if (!normSymbol) throw new Error('Coin symbol is required.');
 
+    const normTf = normalizeRsiTimeframe(rsiTimeframe);
+    if (!normTf) {
+      throw new Error('RSI Timeframe must be one of: 15m, 1h, 2h, 3h, 4h.');
+    }
+
     const parsedInvestment = parseFloat(investmentUsdt);
     const parsedDecrease = parseFloat(priceDecreasePct);
     const parsedUpTrail = upTrailPct === undefined || upTrailPct === null || upTrailPct === '' ? 1.0 : parseFloat(upTrailPct);
     const parsedObi = parseFloat(targetObiPct);
-    const parsedRsi = parseFloat(targetRsi4h);
+    const parsedRsi = parseFloat(targetRsi !== undefined && targetRsi !== null ? targetRsi : targetRsi4h);
     const parsedTp = parseFloat(takeProfitPct);
 
     if (!Number.isFinite(parsedInvestment) || parsedInvestment <= 0) {
@@ -216,7 +277,7 @@ class MexcDipGridEngine {
       throw new Error('OB Index threshold must be between 0% and 100%.');
     }
     if (!Number.isFinite(parsedRsi) || parsedRsi < 0 || parsedRsi > 100) {
-      throw new Error('4h RSI threshold must be between 0 and 100.');
+      throw new Error(`${normTf} RSI threshold must be between 0 and 100.`);
     }
     if (!Number.isFinite(parsedTp) || parsedTp <= 0 || parsedTp >= 500) {
       throw new Error('Take Profit (Sell Limit %) must be greater than 0.');
@@ -231,7 +292,7 @@ class MexcDipGridEngine {
       throw new Error(`Unable to fetch live price for ${normSymbol} from MEXC.`);
     }
 
-    const indicators = await this._getSymbolIndicators(normSymbol);
+    const indicators = await this._getSymbolIndicators(normSymbol, null, normTf);
     const nextBuyTriggerPrice = startPrice * (1 - parsedDecrease / 100);
 
     const card = {
@@ -242,6 +303,7 @@ class MexcDipGridEngine {
       upTrailPct: parsedUpTrail,
       targetObiPct: parsedObi,
       targetRsi4h: parsedRsi,
+      rsiTimeframe: normTf,
       takeProfitPct: parsedTp,
       dryRun: Boolean(dryRun),
       active: true,
@@ -254,11 +316,11 @@ class MexcDipGridEngine {
       currentObiPct: indicators.obiPct,
       bidUsd: indicators.bidUsd,
       askUsd: indicators.askUsd,
-      currentRsi4h: indicators.rsi4h,
+      currentRsi4h: indicators.rsi,
       lastCheck: {
         priceDropMet: false,
         obiMet: indicators.obiPct >= parsedObi,
-        rsiMet: indicators.rsi4h <= parsedRsi,
+        rsiMet: indicators.rsi <= parsedRsi,
         checkedAt: new Date().toISOString()
       },
       openPositions: [],
@@ -273,7 +335,7 @@ class MexcDipGridEngine {
     this.emitCards();
 
     this.log(
-      `Card created for ${normSymbol} [${dryRun ? 'SIM' : 'LIVE'}] | Start: $${startPrice} | Next Buy <= $${nextBuyTriggerPrice.toFixed(4)} (-${parsedDecrease}%) | OBI >= ${parsedObi}% | 4h RSI <= ${parsedRsi} | Sell Limit: +${parsedTp}%`,
+      `Card created for ${normSymbol} [${dryRun ? 'SIM' : 'LIVE'}] | Start: $${startPrice} | Next Buy <= $${nextBuyTriggerPrice.toFixed(4)} (-${parsedDecrease}%) | OBI >= ${parsedObi}% | ${normTf} RSI <= ${parsedRsi} | Sell Limit: +${parsedTp}%`,
       'success',
       normSymbol
     );
@@ -342,6 +404,7 @@ class MexcDipGridEngine {
       }
 
       const depthCache = new Map();
+      const kline60mCache = new Map();
       let changed = false;
 
       for (const card of activeCards) {
@@ -374,26 +437,28 @@ class MexcDipGridEngine {
         if (livePrice >= upBase * (1 + upTrailPct / 100)) {
           card.referencePrice = livePrice;
           card.localLowPrice = livePrice;
-          card.nextBuyTriggerPrice = livePrice * (1 - card.priceDecreasePct / 100);
+          card.nextBuyTriggerPrice = this._computeNextBuyTrigger(card);
           this.log(
-            `📈 [UPWARD TRAIL] ${card.symbol} rose +${upTrailPct}% from $${upBase} to $${livePrice}. Next Buy raised to $${card.nextBuyTriggerPrice.toFixed(4)} (-${card.priceDecreasePct}%).`,
+            `📈 [UPWARD TRAIL] ${card.symbol} rose +${upTrailPct}% from $${upBase} to $${livePrice}. Next Buy updated to $${card.nextBuyTriggerPrice.toFixed(4)}.`,
             'info',
             card.symbol
           );
           changed = true;
         }
 
-        // 3. Refresh live MEXC OBI and 4h RSI
-        const indicators = await this._getSymbolIndicators(card.symbol, depthCache);
+        // 3. Refresh live MEXC OBI and selected-timeframe RSI
+        const rsiTf = normalizeRsiTimeframe(card.rsiTimeframe) || '4h';
+        card.rsiTimeframe = rsiTf;
+        const indicators = await this._getSymbolIndicators(card.symbol, depthCache, rsiTf, kline60mCache);
         card.currentObiPct = indicators.obiPct;
         card.bidUsd = indicators.bidUsd;
         card.askUsd = indicators.askUsd;
-        card.currentRsi4h = indicators.rsi4h;
-        card.nextBuyTriggerPrice = card.referencePrice * (1 - card.priceDecreasePct / 100);
+        card.currentRsi4h = indicators.rsi;
+        card.nextBuyTriggerPrice = this._computeNextBuyTrigger(card);
 
         const priceDropMet = livePrice <= card.nextBuyTriggerPrice;
         const obiMet = indicators.obiPct >= card.targetObiPct;
-        const rsiMet = indicators.rsi4h <= card.targetRsi4h;
+        const rsiMet = indicators.rsi <= card.targetRsi4h;
 
         card.lastCheck = {
           priceDropMet,
@@ -427,7 +492,7 @@ class MexcDipGridEngine {
             card.referencePrice = newTrigger / decFactor;
             card.localLowPrice = livePrice;
             this.log(
-              `📉 [STEP DOWN] ${card.symbol} broke below $${stepDownThreshold.toFixed(4)} at $${livePrice} (OBI ${indicators.obiPct}% vs ≥${card.targetObiPct}%, 4h RSI ${indicators.rsi4h} vs ≤${card.targetRsi4h}). Active Buy Zone shifted to <= $${newTrigger.toFixed(4)} (next step: $${(newTrigger * decFactor).toFixed(4)}).`,
+              `📉 [STEP DOWN] ${card.symbol} broke below $${stepDownThreshold.toFixed(4)} at $${livePrice} (OBI ${indicators.obiPct}% vs ≥${card.targetObiPct}%, ${rsiTf} RSI ${indicators.rsi} vs ≤${card.targetRsi4h}). Active Buy Zone shifted to <= $${newTrigger.toFixed(4)} (next step: $${(newTrigger * decFactor).toFixed(4)}).`,
               'info',
               card.symbol
             );
@@ -536,8 +601,8 @@ class MexcDipGridEngine {
     if (sellPrice > card.referencePrice) {
       card.referencePrice = sellPrice;
       card.localLowPrice = sellPrice;
-      card.nextBuyTriggerPrice = card.referencePrice * (1 - card.priceDecreasePct / 100);
     }
+    card.nextBuyTriggerPrice = this._computeNextBuyTrigger(card);
 
     this.log(
       `💰 [TAKE PROFIT HIT] ${card.symbol} Sell Limit #${pos.sellOrderId} filled at $${sellPrice.toFixed(4)} | Profit: +$${profitUsdt.toFixed(4)} USDT (+${profitPct.toFixed(2)}%)`,
@@ -553,8 +618,22 @@ class MexcDipGridEngine {
       return false;
     }
 
+    const lowestOpen = this._getLowestOpenBuyPrice(card);
+    if (lowestOpen !== null) {
+      const maxAllowedBuy = lowestOpen * (1 - card.priceDecreasePct / 100);
+      if (currentPrice > maxAllowedBuy) {
+        this.log(
+          `🛡️ [SPACING GUARD] Skipped ${card.symbol} buy @ $${currentPrice}: must be <= $${maxAllowedBuy.toFixed(4)} (-${card.priceDecreasePct}% below lowest open buy $${lowestOpen}).`,
+          'info',
+          card.symbol
+        );
+        return false;
+      }
+    }
+
+    const rsiTf = normalizeRsiTimeframe(card.rsiTimeframe) || '4h';
     this.log(
-      `🎯 [BUY SIGNAL MATCHED] ${card.symbol} @ $${currentPrice} (<= $${card.nextBuyTriggerPrice.toFixed(4)}, -${card.priceDecreasePct}%) | OBI: ${card.currentObiPct}% (>= ${card.targetObiPct}%) | 4h RSI: ${card.currentRsi4h} (<= ${card.targetRsi4h})`,
+      `🎯 [BUY SIGNAL MATCHED] ${card.symbol} @ $${currentPrice} (<= $${card.nextBuyTriggerPrice.toFixed(4)}, -${card.priceDecreasePct}%) | OBI: ${card.currentObiPct}% (>= ${card.targetObiPct}%) | ${rsiTf} RSI: ${card.currentRsi4h} (<= ${card.targetRsi4h})`,
       'info',
       card.symbol
     );
