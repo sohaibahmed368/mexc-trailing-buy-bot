@@ -38,6 +38,9 @@ export default function CredentialForm({ config, backendUrl, onUpdated }: Creden
   };
 
   const handleDisconnect = async () => {
+    if (!window.confirm('Disconnect MEXC API keys? Live buy and Sell Limit monitoring will pause until reconnected.')) {
+      return;
+    }
     setLoading(true);
     setError(null);
     try {

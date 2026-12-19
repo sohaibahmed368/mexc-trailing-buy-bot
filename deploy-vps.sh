@@ -8,11 +8,14 @@ echo "==========================================================================
 BOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 echo "Working directory: $BOT_DIR"
 
-# 1. Backup live cards & credentials before pull
+# 1. Backup live cards & credentials before pull (never overwrite valid BOT_DIR credentials with stale ~/www)
 mkdir -p /tmp/mexc_bot_backup
-[ -f "$BOT_DIR/backend/data/cards.json" ] && cp -f "$BOT_DIR/backend/data/cards.json" /tmp/mexc_bot_backup/cards.json || true
-[ -f "$BOT_DIR/backend/config/credentials.json" ] && cp -f "$BOT_DIR/backend/config/credentials.json" /tmp/mexc_bot_backup/credentials.json || true
-[ -f "$HOME/www/backend/config/credentials.json" ] && cp -f "$HOME/www/backend/config/credentials.json" /tmp/mexc_bot_backup/credentials.json || true
+[ -s "$BOT_DIR/backend/data/cards.json" ] && cp -f "$BOT_DIR/backend/data/cards.json" /tmp/mexc_bot_backup/cards.json || true
+if [ -s "$BOT_DIR/backend/config/credentials.json" ]; then
+  cp -f "$BOT_DIR/backend/config/credentials.json" /tmp/mexc_bot_backup/credentials.json
+elif [ -s "$HOME/www/backend/config/credentials.json" ]; then
+  cp -f "$HOME/www/backend/config/credentials.json" /tmp/mexc_bot_backup/credentials.json
+fi
 
 # 2. Pull latest clean code from GitHub main
 git fetch origin main

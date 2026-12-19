@@ -43,6 +43,7 @@ class MexcDipGridEngine {
     this.depthCursor = 0;
     this.wafCooldownUntil = 0;
     this.wafConsecutiveHits = 0;
+    this.lastMissingCredsWarnAt = 0;
     this.logsSaveTimer = null;
     this.cardsSaveTimer = null;
     this.wsDepth = new MexcWsDepthManager((msg) => this.log(`[WS DEPTH] ${msg}`, 'warning'));
@@ -785,6 +786,15 @@ class MexcDipGridEngine {
 
   async _checkOpenSellLimits(card, livePrice) {
     if (!Array.isArray(card.openPositions) || card.openPositions.length === 0) {
+      return false;
+    }
+
+    if (!card.dryRun && !this.mexcClient.hasCredentials()) {
+      const now = Date.now();
+      if (now - (this.lastMissingCredsWarnAt || 0) >= 60000) {
+        this.lastMissingCredsWarnAt = now;
+        this.log('⚠️ MEXC API keys are not connected — open Sell Limits cannot be checked until you reconnect your API keys in the sidebar.', 'warning');
+      }
       return false;
     }
 
