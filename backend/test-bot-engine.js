@@ -690,6 +690,122 @@ async function runTests() {
   aaplEngine.stop();
   fs.rmSync(tmpDirAapl, { recursive: true, force: true });
 
+  // 9. TAOUSDT 0.01 Step-Size Partial Sell Profit Fix (must NOT record -30.62% fake loss!)
+  const tmpDirTao = fs.mkdtempSync(path.join(os.tmpdir(), 'mexc-bot-tao-'));
+  const taoClient = new MockMexcClient();
+  taoClient.price = 172.00;
+  taoClient.obiBidUsd = 70000;
+  taoClient.obiAskUsd = 30000;
+  taoClient.rsiDirection = 'down';
+  taoClient.getAllTickerPrices = async () => [{ symbol: 'TAOUSDT', price: String(taoClient.price) }];
+  taoClient.getSymbolRules = async () => ({
+    symbol: 'TAOUSDT',
+    baseAsset: 'TAO',
+    quoteAsset: 'USDT',
+    baseAssetPrecision: 3,
+    quotePrecision: 2,
+    quoteAmountPrecision: 1,
+    baseSizePrecision: 0.01
+  });
+  taoClient.getBalances = async () => [
+    { asset: 'USDT', free: 500, locked: 0 },
+    { asset: 'TAO', free: taoClient.baseFreeBalance, locked: 0 }
+  ];
+
+  const taoEngine = new MexcDipGridEngine(taoClient, null, tmpDirTao);
+  const taoCard = await taoEngine.createCard({
+    symbol: 'TAOUSDT',
+    investmentUsdt: 4.96,
+    priceDecreasePct: 0.5,
+    upTrailPct: 1.0,
+    targetObiPct: 60,
+    targetRsi4h: 50,
+    rsiTimeframe: '2h',
+    takeProfitPct: 0.6,
+    dryRun: false
+  });
+  taoClient.price = 171.05; // 4.96 / 171.05 = 0.028997 TAO -> stepSize 0.01 sells 0.02 TAO
+  await taoEngine.tick();
+  assert.strictEqual(taoCard.openPositions.length, 1, 'TAOUSDT should open 1 position');
+  const taoPos = taoCard.openPositions[0];
+  assert.strictEqual(taoPos.quantity, 0.02, 'Sell limit qty should floor to 0.01 stepSize (0.02)');
+  assert(taoPos.boughtQty > 0.028, 'Original boughtQty (~0.029) must be preserved on position');
+
+  // Fill the 0.02 Sell Limit @ +0.6% (~172.08 -> received ~3.4416)
+  taoClient.fillSellOrder(taoPos.sellOrderId);
+  await taoEngine.tick();
+  assert.strictEqual(taoCard.openPositions.length, 0, 'Position should close after SELL fills');
+  assert.strictEqual(taoCard.completedTrades.length, 1);
+  const taoTrade = taoCard.completedTrades[0];
+  assert(taoTrade.profitUsdt > 0, `TAOUSDT partial step sell profitUsdt must be positive, got ${taoTrade.profitUsdt}`);
+  assert(taoTrade.profitPct > 0.5 && taoTrade.profitPct < 0.7, `TAOUSDT profitPct should reflect ~+0.6% on sold qty, got ${taoTrade.profitPct}%`);
+  assert(taoTrade.unsoldDustQty > 0.008, `Unsold dust qty (~0.009) should be tracked, got ${taoTrade.unsoldDustQty}`);
+
+  // Also test legacy openPosition WITHOUT boughtQty field (existing server cards recovery)
+  const legacyPos = {
+    id: 'pos_legacy_tao',
+    buyOrderId: 'mock_buy_legacy',
+    sellOrderId: 'mock_sell_legacy',
+    buyPrice: 171.31,
+    sellLimitPrice: 172.34,
+    quantity: 0.02,
+    investedUsdt: 4.96,
+    status: 'SELL_LIMIT_PLACED',
+    boughtAt: new Date().toISOString()
+  };
+  taoCard.openPositions.push(legacyPos);
+  taoClient.orderStatuses.set('mock_sell_legacy', {
+    orderId: 'mock_sell_legacy',
+    status: 'FILLED',
+    executedQty: '0.02',
+    cummulativeQuoteQty: '3.4468'
+  });
+  await taoEngine.tick();
+  assert.strictEqual(taoCard.completedTrades.length, 2);
+  assert(taoCard.completedTrades[0].profitUsdt > 0, `Legacy TAO position without boughtQty must also compute positive profitUsdt (~+$0.0205), got ${taoCard.completedTrades[0].profitUsdt}`);
+  taoEngine.stop();
+  fs.rmSync(tmpDirTao, { recursive: true, force: true });
+
+  // 10. Decoupled Fast Tick + Slow Background REST Sync (47 cards emit ~2.5s updates without blocking)
+  const tmpDir47 = fs.mkdtempSync(path.join(os.tmpdir(), 'mexc-bot-47-'));
+  const client47 = new MockMexcClient();
+  client47.price = 100;
+  const prices47 = [];
+  for (let i = 1; i <= 47; i++) prices47.push({ symbol: `FAST${i}USDT`, price: '100' });
+  client47.getAllTickerPrices = async () => prices47;
+  client47.getKlines = async () => {
+    await new Promise((r) => setTimeout(r, 120)); // slow REST endpoint simulation
+    const stepMs = 3600000;
+    const startTs = Date.now() - 100 * stepMs;
+    return Array.from({ length: 100 }, (_, i) => [startTs + i * stepMs, 100, 100, 100, 100]);
+  };
+  const emittedFast = [];
+  const io47 = { emit: (ev, data) => { if (ev === 'cards_tick') emittedFast.push(data.length); } };
+  const eng47 = new MexcDipGridEngine(client47, io47, tmpDir47);
+  for (let i = 1; i <= 47; i++) {
+    await eng47.createCard({
+      symbol: `FAST${i}USDT`,
+      investmentUsdt: 10,
+      priceDecreasePct: 0.5,
+      targetObiPct: 60,
+      targetRsi4h: 50,
+      rsiTimeframe: '1h',
+      takeProfitPct: 0.6,
+      dryRun: true
+    });
+  }
+  eng47.isRunning = true;
+  // Trigger slow REST sync in background, then run fast tick({ syncRest: false }) concurrently
+  const slowPromise = eng47._syncSlowRest(eng47.cards, new Map(prices47.map((p) => [p.symbol, 100])));
+  const fastStart = Date.now();
+  await eng47.tick({ syncRest: false });
+  const fastElapsed = Date.now() - fastStart;
+  assert(fastElapsed < 80, `Fast tick must stay unblocked (<80ms) while slow REST runs, took ${fastElapsed}ms`);
+  assert.strictEqual(emittedFast[0], 47, 'Fast tick must emit cards_tick for all 47 active cards immediately');
+  await slowPromise;
+  eng47.stop();
+  fs.rmSync(tmpDir47, { recursive: true, force: true });
+
   // Stop timers & cleanup temp test dir
   engine.stop();
   fs.rmSync(tmpDir, { recursive: true, force: true });
