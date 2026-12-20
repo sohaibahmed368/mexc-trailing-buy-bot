@@ -2,7 +2,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { calculateOrderBookIndex, calculateRsi, aggregateKlinesToHours } = require('./indicators');
+const { calculateOrderBookIndex, estimateMarketBuyFillPrice, calculateRsi, aggregateKlinesToHours } = require('./indicators');
 const { decodeLimitDepthProtobuf } = require('./mexc-ws-depth');
 const MexcDipGridEngine = require('./bot-engine');
 
@@ -11,6 +11,7 @@ class MockMexcClient {
     this.price = 60000;
     this.obiBidUsd = 65000;
     this.obiAskUsd = 35000;
+    this.customAsks = null;
     this.rsiDirection = 'down';
     this.orderSeq = 1;
     this.placedOrders = [];
@@ -36,9 +37,10 @@ class MockMexcClient {
   }
 
   async getDepth() {
+    const asks = this.customAsks || [[String(this.price), String(this.obiAskUsd / this.price)]];
     return {
-      bids: [[String(this.price - 1), String(this.obiBidUsd / (this.price - 1))]],
-      asks: [[String(this.price + 1), String(this.obiAskUsd / (this.price + 1))]]
+      bids: [[String(this.price - 0.01), String(this.obiBidUsd / Math.max(0.01, this.price - 0.01))]],
+      asks
     };
   }
 
@@ -156,6 +158,7 @@ async function runTests() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mexc-bot-test-'));
   const client = new MockMexcClient();
   const engine = new MexcDipGridEngine(client, null, tmpDir);
+  engine.buyCooldownMs = 0; // Rapid multi-tick simulation without waiting 10s between test dips
 
   const card = await engine.createCard({
     symbol: 'BTCUSDT',
@@ -508,9 +511,11 @@ async function runTests() {
         price: String(idx === 0 && coin1PriceOverride !== null ? coin1PriceOverride : 100 + idx)
       }));
     },
-    async getDepth() {
+    async getDepth(symbol) {
       depthCallsInTick++;
-      return { bids: [['100', '6']], asks: [['100', '4']] };
+      const idx = syms35.indexOf(symbol);
+      const p = idx >= 0 ? (idx === 0 && coin1PriceOverride !== null ? coin1PriceOverride : 100 + idx) : 100;
+      return { bids: [[String(p), '60']], asks: [[String(p), '40']] };
     },
     async getKlines(symbol) {
       klineCallsInTick++;
@@ -621,6 +626,69 @@ async function runTests() {
 
   eng35.stop();
   fs.rmSync(tmpDir35, { recursive: true, force: true });
+
+  // 8. AAPLONUSDT Wide-Spread Bug Reproduction + Ask VWAP Slippage + 10s Cooldown Guard
+  const tmpDirAapl = fs.mkdtempSync(path.join(os.tmpdir(), 'mexc-bot-aapl-'));
+  const aaplClient = new MockMexcClient();
+  aaplClient.price = 340.52;
+  aaplClient.obiBidUsd = 65000;
+  aaplClient.obiAskUsd = 35000;
+  aaplClient.rsiDirection = 'down';
+  aaplClient.getAllTickerPrices = async () => [{ symbol: 'AAPLONUSDT', price: String(aaplClient.price) }];
+
+  const aaplEngine = new MexcDipGridEngine(aaplClient, null, tmpDirAapl);
+  const aaplCard = await aaplEngine.createCard({
+    symbol: 'AAPLONUSDT',
+    investmentUsdt: 10,
+    priceDecreasePct: 0.5,
+    upTrailPct: 1.0,
+    targetObiPct: 60,
+    targetRsi4h: 50,
+    rsiTimeframe: '1h',
+    takeProfitPct: 0.6,
+    dryRun: false
+  });
+  assert(Math.abs(aaplCard.nextBuyTriggerPrice - 338.8174) < 0.01);
+
+  // Last trade drops to 338.80 (-0.51%), BUT bestAsk on order book is still 340.74 -> MUST BLOCK BUY!
+  aaplClient.price = 338.80;
+  aaplClient.customAsks = [['340.74', '5']];
+  await aaplEngine.tick();
+  assert.strictEqual(aaplCard.openPositions.length, 0, 'Must NOT buy when bestAsk (340.74) > nextBuy (338.82)');
+
+  // Now bestAsk drops to 338.80, BUT only $4 is at 338.80 and $6 is at 340.74 -> VWAP > 338.82 -> MUST BLOCK!
+  aaplClient.customAsks = [['338.80', String(4 / 338.80)], ['340.74', '5']];
+  const est = estimateMarketBuyFillPrice({ asks: aaplClient.customAsks }, 10);
+  assert(est.estimatedFillPrice > 339.5, 'Mixed depth VWAP should exceed trigger');
+  await aaplEngine.tick();
+  assert.strictEqual(aaplCard.openPositions.length, 0, 'Must block Market Buy when Ask VWAP slippage exceeds trigger');
+
+  // Now full $10+ liquidity exists at 338.80 -> Buy #1 executes!
+  aaplClient.customAsks = [['338.80', '1']];
+  aaplClient.placedOrders = [];
+  await aaplEngine.tick();
+  assert.strictEqual(aaplCard.openPositions.length, 1, 'Should execute Buy #1 when real Ask VWAP <= trigger');
+
+  // Immediately on next tick (<10s), even if price & ask drop to 336.50, 10s cooldown blocks rapid double-buy
+  aaplClient.price = 336.50;
+  aaplClient.customAsks = [['336.50', '1']];
+  await aaplEngine.tick();
+  assert.strictEqual(aaplCard.openPositions.length, 1, '10s buy cooldown must prevent back-to-back tick double buys');
+
+  // After 10s passes, if bestAsk is 338.00 (> 338.80*0.995 = 337.106), spacing guard STILL blocks
+  aaplEngine.lastBuyAtByCard.set(aaplCard.id, Date.now() - 11000);
+  aaplClient.price = 336.50; // last trade dipped
+  aaplClient.customAsks = [['338.00', '1']]; // ask didn't dip 0.5%
+  await aaplEngine.tick();
+  assert.strictEqual(aaplCard.openPositions.length, 1, 'Ask spacing guard must block buy within 0.5% of open 338.80');
+
+  // When bestAsk actually drops <= 337.106 (e.g. 337.00), Buy #2 succeeds!
+  aaplClient.customAsks = [['337.00', '1']];
+  await aaplEngine.tick();
+  assert.strictEqual(aaplCard.openPositions.length, 2, 'Buy #2 executes once Ask is >= 0.5% below open Buy #1');
+
+  aaplEngine.stop();
+  fs.rmSync(tmpDirAapl, { recursive: true, force: true });
 
   // Stop timers & cleanup temp test dir
   engine.stop();

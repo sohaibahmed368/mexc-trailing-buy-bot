@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   calculateOrderBookIndex,
+  estimateMarketBuyFillPrice,
   calculateRsi,
   normalizeRsiTimeframe,
   aggregateKlinesToHours
@@ -40,6 +41,9 @@ class MexcDipGridEngine {
     this.rsiCache = new Map(); // symbol:tf -> { rsi, fetchedAt }
     this.obiCache = new Map(); // symbol -> { obiPct, bidUsd, askUsd, fetchedAt }
     this.posCheckCache = new Map(); // posId -> lastCheckedMs
+    this.lastBuyAtByCard = new Map(); // cardId -> timestampMs
+    this.lastGuardLogByCard = new Map(); // cardId -> timestampMs
+    this.buyCooldownMs = 10000;
     this.depthCursor = 0;
     this.wafCooldownUntil = 0;
     this.wafConsecutiveHits = 0;
@@ -716,7 +720,7 @@ class MexcDipGridEngine {
         const cachedObi = wsObi || this.obiCache.get(card.symbol);
         const obiData = depthCache.has(card.symbol)
           ? calculateOrderBookIndex(depthCache.get(card.symbol))
-          : (cachedObi || { obiPct: card.currentObiPct || 50.0, bidUsd: card.bidUsd || 0, askUsd: card.askUsd || 0 });
+          : (cachedObi || { obiPct: card.currentObiPct || 50.0, bidUsd: card.bidUsd || 0, askUsd: card.askUsd || 0, bestAsk: 0 });
         const cachedRsi = this.rsiCache.get(`${card.symbol}:${rsiTf}`);
         const rsiVal = this._computeLiveRsi(cachedRsi, livePrice, card.currentRsi4h || 50.0);
 
@@ -726,7 +730,9 @@ class MexcDipGridEngine {
         card.currentRsi4h = rsiVal;
         card.nextBuyTriggerPrice = this._computeNextBuyTrigger(card);
 
-        const priceDropMet = livePrice <= card.nextBuyTriggerPrice;
+        // A Market Buy executes at bestAsk, not last trade price (prevents wide-spread fills above trigger/spacing)
+        const buyCheckPrice = obiData.bestAsk > 0 ? obiData.bestAsk : livePrice;
+        const priceDropMet = buyCheckPrice <= card.nextBuyTriggerPrice;
         const obiMet = obiData.obiPct >= card.targetObiPct;
         const rsiMet = rsiVal <= card.targetRsi4h;
 
@@ -739,30 +745,33 @@ class MexcDipGridEngine {
         tickChanged = true;
 
         // Execute Buy + Sell Limit if ALL 3 gates pass;
-        // otherwise keep Next Buy armed inside [nextBuy*(1-D), nextBuy] and only step down when price breaks below nextBuy*(1-D)
+        // otherwise keep Next Buy armed inside [nextBuy*(1-D), nextBuy] and only step down when buyCheckPrice breaks below nextBuy*(1-D)
         const decFactor = 1 - card.priceDecreasePct / 100;
         if (priceDropMet && obiMet && rsiMet && !this.processingCards.has(card.id)) {
-          this.processingCards.add(card.id);
-          try {
-            const executed = await this._executeBuyAndPlaceSellLimit(card, livePrice);
-            if (executed) structuralChanged = true;
-          } finally {
-            this.processingCards.delete(card.id);
+          const lastBuyMs = this.lastBuyAtByCard.get(card.id) || 0;
+          if (now - lastBuyMs >= this.buyCooldownMs) {
+            this.processingCards.add(card.id);
+            try {
+              const executed = await this._executeBuyAndPlaceSellLimit(card, buyCheckPrice, depthCache.get(card.symbol) || null);
+              if (executed) structuralChanged = true;
+            } finally {
+              this.processingCards.delete(card.id);
+            }
           }
         } else if (priceDropMet && !(obiMet && rsiMet)) {
           const stepDownThreshold = card.nextBuyTriggerPrice * decFactor;
-          if (livePrice <= stepDownThreshold && decFactor > 0) {
+          if (buyCheckPrice <= stepDownThreshold && decFactor > 0) {
             let newTrigger = card.nextBuyTriggerPrice;
             let steps = 0;
-            while (livePrice <= newTrigger * decFactor && steps < 500) {
+            while (buyCheckPrice <= newTrigger * decFactor && steps < 500) {
               newTrigger = newTrigger * decFactor;
               steps++;
             }
             card.nextBuyTriggerPrice = newTrigger;
             card.referencePrice = newTrigger / decFactor;
-            card.localLowPrice = livePrice;
+            card.localLowPrice = Math.min(card.localLowPrice, buyCheckPrice);
             this.log(
-              `📉 [STEP DOWN] ${card.symbol} broke below $${stepDownThreshold.toFixed(4)} at $${livePrice} (OBI ${obiData.obiPct}% vs ≥${card.targetObiPct}%, ${rsiTf} RSI ${rsiVal} vs ≤${card.targetRsi4h}). Active Buy Zone shifted to <= $${newTrigger.toFixed(4)} (next step: $${(newTrigger * decFactor).toFixed(4)}).`,
+              `📉 [STEP DOWN] ${card.symbol} broke below $${stepDownThreshold.toFixed(4)} at $${buyCheckPrice} (OBI ${obiData.obiPct}% vs ≥${card.targetObiPct}%, ${rsiTf} RSI ${rsiVal} vs ≤${card.targetRsi4h}). Active Buy Zone shifted to <= $${newTrigger.toFixed(4)} (next step: $${(newTrigger * decFactor).toFixed(4)}).`,
               'info',
               card.symbol
             );
@@ -898,21 +907,56 @@ class MexcDipGridEngine {
     );
   }
 
-  async _executeBuyAndPlaceSellLimit(card, currentPrice) {
+  _logGuardedSkip(card, message) {
+    const now = Date.now();
+    const last = this.lastGuardLogByCard.get(card.id) || 0;
+    if (now - last >= 30000) {
+      this.lastGuardLogByCard.set(card.id, now);
+      this.log(message, 'info', card.symbol);
+    }
+  }
+
+  async _executeBuyAndPlaceSellLimit(card, currentPrice, cachedDepth = null) {
     if (!card.dryRun && !this.mexcClient.hasCredentials()) {
       card.lastError = 'MEXC API credentials not connected.';
       this.log(`Skipped ${card.symbol} buy: MEXC API credentials missing.`, 'warning', card.symbol);
       return false;
     }
 
+    const decFactor = 1 - card.priceDecreasePct / 100;
     const lowestOpen = this._getLowestOpenBuyPrice(card);
-    if (lowestOpen !== null) {
-      const maxAllowedBuy = lowestOpen * (1 - card.priceDecreasePct / 100);
-      if (currentPrice > maxAllowedBuy) {
-        this.log(
-          `🛡️ [SPACING GUARD] Skipped ${card.symbol} buy @ $${currentPrice}: must be <= $${maxAllowedBuy.toFixed(4)} (-${card.priceDecreasePct}% below lowest open buy $${lowestOpen}).`,
-          'info',
-          card.symbol
+    const maxBySpacing = lowestOpen !== null ? lowestOpen * decFactor : Infinity;
+    const maxAllowedBuy = Math.min(card.nextBuyTriggerPrice, maxBySpacing);
+
+    if (currentPrice > maxAllowedBuy) {
+      this._logGuardedSkip(
+        card,
+        `🛡️ [SPACING GUARD] Skipped ${card.symbol} buy @ $${currentPrice}: must be <= $${maxAllowedBuy.toFixed(4)}${lowestOpen !== null ? ` (-${card.priceDecreasePct}% below lowest open $${lowestOpen})` : ''}.`
+      );
+      return false;
+    }
+
+    // Verify real live Order Book Ask & VWAP before firing Market Buy (blocks wide-spread bad fills)
+    let depthForCheck = cachedDepth;
+    if (!card.dryRun) {
+      try {
+        depthForCheck = await this.mexcClient.getDepth(card.symbol, 20);
+      } catch (depthErr) {
+        this._logGuardedSkip(card, `⚠️ [DEPTH GUARD] Skipped ${card.symbol} buy: failed live depth check (${depthErr.message}).`);
+        return false;
+      }
+    }
+
+    if (depthForCheck && Array.isArray(depthForCheck.asks) && depthForCheck.asks.length > 0) {
+      const fillEst = estimateMarketBuyFillPrice(depthForCheck, card.investmentUsdt);
+      if (fillEst.bestAsk <= 0 || fillEst.insufficientDepth) {
+        this._logGuardedSkip(card, `🛡️ [LIQUIDITY GUARD] Skipped ${card.symbol} buy: insufficient ask liquidity for $${card.investmentUsdt} USDT.`);
+        return false;
+      }
+      if (fillEst.estimatedFillPrice > maxAllowedBuy || fillEst.bestAsk > maxAllowedBuy) {
+        this._logGuardedSkip(
+          card,
+          `🛡️ [ASK / SPREAD GUARD] Skipped ${card.symbol} buy: live Ask $${fillEst.bestAsk} (est. fill $${fillEst.estimatedFillPrice.toFixed(4)}) > max allowed $${maxAllowedBuy.toFixed(4)}.`
         );
         return false;
       }
@@ -945,8 +989,9 @@ class MexcDipGridEngine {
       card.openPositions.unshift(pos);
       card.referencePrice = buyPrice;
       card.localLowPrice = buyPrice;
-      card.nextBuyTriggerPrice = buyPrice * (1 - card.priceDecreasePct / 100);
+      card.nextBuyTriggerPrice = this._computeNextBuyTrigger(card);
       card.lastError = null;
+      this.lastBuyAtByCard.set(card.id, Date.now());
 
       this.log(
         `🧪 [SIM BUY + SELL LIMIT] Bought ${pos.quantity} ${card.symbol} @ $${buyPrice} -> Sell Limit set @ $${sellLimitPrice} (+${card.takeProfitPct}%). Next buy trigger: <= $${card.nextBuyTriggerPrice.toFixed(4)}`,
@@ -987,8 +1032,8 @@ class MexcDipGridEngine {
       // Immediately lock referencePrice to buyPrice so next buy cannot fire at this same level
       card.referencePrice = buyPrice;
       card.localLowPrice = buyPrice;
-      card.nextBuyTriggerPrice = buyPrice * (1 - card.priceDecreasePct / 100);
       card.lastError = null;
+      this.lastBuyAtByCard.set(card.id, Date.now());
 
       const rules = await this.mexcClient.getSymbolRules(card.symbol);
       const rawSellPrice = buyPrice * (1 + card.takeProfitPct / 100);
@@ -1015,6 +1060,7 @@ class MexcDipGridEngine {
 
       await this._placeSellLimitForPosition(card, pos, rules);
       card.openPositions.unshift(pos);
+      card.nextBuyTriggerPrice = this._computeNextBuyTrigger(card);
       return true;
     } catch (err) {
       card.lastError = err.message;

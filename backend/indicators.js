@@ -61,13 +61,13 @@ function calculateOrderBookIndex(depthData) {
   let bidUsd = 0;
   let askUsd = 0;
   let bestBid = 0;
-  let bestAsk = 0;
+  let bestAsk = Infinity;
 
   for (let i = 0; i < depthData.bids.length; i++) {
     const price = parseFloat(depthData.bids[i][0] || 0);
     const qty = parseFloat(depthData.bids[i][1] || 0);
     if (price > 0 && qty > 0) {
-      if (i === 0) bestBid = price;
+      if (price > bestBid) bestBid = price;
       bidUsd += price * qty;
     }
   }
@@ -76,10 +76,11 @@ function calculateOrderBookIndex(depthData) {
     const price = parseFloat(depthData.asks[i][0] || 0);
     const qty = parseFloat(depthData.asks[i][1] || 0);
     if (price > 0 && qty > 0) {
-      if (i === 0) bestAsk = price;
+      if (price < bestAsk) bestAsk = price;
       askUsd += price * qty;
     }
   }
+  if (bestAsk === Infinity) bestAsk = 0;
 
   const totalUsd = bidUsd + askUsd;
   const obiPct = totalUsd > 0 ? (bidUsd / totalUsd) * 100 : 50.0;
@@ -132,10 +133,51 @@ function calculateRsi(klines, period = 14) {
   return parseFloat(rsi.toFixed(2));
 }
 
+function estimateMarketBuyFillPrice(depthData, quoteAmountUsdt) {
+  if (!depthData || !Array.isArray(depthData.asks) || depthData.asks.length === 0) {
+    return { bestAsk: 0, estimatedFillPrice: 0, availableAskUsd: 0 };
+  }
+
+  const sortedAsks = depthData.asks
+    .map((lvl) => [parseFloat(lvl[0] || 0), parseFloat(lvl[1] || 0)])
+    .filter(([p, q]) => p > 0 && q > 0)
+    .sort((a, b) => a[0] - b[0]);
+
+  if (sortedAsks.length === 0) {
+    return { bestAsk: 0, estimatedFillPrice: 0, availableAskUsd: 0 };
+  }
+
+  const bestAsk = sortedAsks[0][0];
+  let remainingUsdt = Number.isFinite(quoteAmountUsdt) && quoteAmountUsdt > 0 ? quoteAmountUsdt : 0;
+  let totalBaseQty = 0;
+  let totalQuoteSpent = 0;
+  let availableAskUsd = 0;
+
+  for (const [price, qty] of sortedAsks) {
+    const levelUsd = price * qty;
+    availableAskUsd += levelUsd;
+    if (remainingUsdt > 0) {
+      const spendHere = Math.min(remainingUsdt, levelUsd);
+      totalBaseQty += spendHere / price;
+      totalQuoteSpent += spendHere;
+      remainingUsdt -= spendHere;
+    }
+  }
+
+  const estimatedFillPrice = totalBaseQty > 0 ? totalQuoteSpent / totalBaseQty : bestAsk;
+  return {
+    bestAsk,
+    estimatedFillPrice,
+    availableAskUsd: parseFloat(availableAskUsd.toFixed(2)),
+    insufficientDepth: remainingUsdt > 0.01
+  };
+}
+
 module.exports = {
   RSI_TIMEFRAMES,
   normalizeRsiTimeframe,
   aggregateKlinesToHours,
   calculateOrderBookIndex,
+  estimateMarketBuyFillPrice,
   calculateRsi
 };
